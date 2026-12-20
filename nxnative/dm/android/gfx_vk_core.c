@@ -8,6 +8,7 @@
 //   (event writes, counter reports), as nvn_mtl.m does in its completion handler.
 #define _GNU_SOURCE
 #include "gfx_vk.h"
+#include "gfx_vk_pool_ahb.h"
 #include "nvn_queue.h"
 #include "nvn_hmap.h"
 #include "nvn_dirty.h"
@@ -531,6 +532,11 @@ static int drv_has_gpu(PFN_vkGetInstanceProcAddr g) {
 }
 
 static PFN_vkGetDeviceFaultInfoEXT g_fault_info;   // VK_EXT_device_fault on (vk_init): what the driver says of a lost device (vk_device_lost); NULL: not offered
+static uint64_t g_pool_ahb_cpu = VK_POOL_AHB_CPU_OFTEN;
+static int g_pool_ahb_probe_required;
+
+static void pool_ahb_init(int supported);
+
 void vk_init(void) {
     static int done; if (done) return; done = 1;
     { const char *e = getenv("DM_VK_DYN_SSBO"); V.dyn_ssbo = e && atoi(e); }
@@ -813,6 +819,9 @@ void vk_init(void) {
     vkGetDeviceProcAddr = (PFN_vkGetDeviceProcAddr)p_vkGetInstanceProcAddr(V.inst, "vkGetDeviceProcAddr");
 #define VK_LOADD(f) f = (PFN_##f)vkGetDeviceProcAddr(V.dev, #f); if (!f) f = (PFN_##f)vkGetDeviceProcAddr(V.dev, #f "KHR"); if (!f) f = (PFN_##f)p_vkGetInstanceProcAddr(V.inst, #f);   // a promoted function by its extension's name (Vulkan 1.1 / 1.2 devices)
     VK_DEV_FNS(VK_LOADD)
+    if (V.props.vendorID == 0x13b5u)
+        pool_ahb_init(has_ext(ex, ne, "VK_ANDROID_external_memory_android_hardware_buffer") &&
+                      has_ext(ex, ne, "VK_EXT_queue_family_foreign"));
     mem_acct_install(); kt_install(); uab_install(); mr_install(); fp_install();
     if (dfault.deviceFault) g_fault_info = (PFN_vkGetDeviceFaultInfoEXT)vkGetDeviceProcAddr(V.dev, "vkGetDeviceFaultInfoEXT");
     VKLOG("VK_EXT_device_fault %s", g_fault_info ? "on: a lost device logs what the driver says of it" : "not offered by the driver");   // device memory accounting (DM_VK_MEM_ACCT): every vkAllocateMemory / vkFreeMemory through the function table goes through it
@@ -958,7 +967,7 @@ static void copy_resident(uint8_t *dst, const uint8_t *src, uint64_t size) {
 // ball's capture assets load (they drop old pools as they make new ones; the game waits on them, frames of 100-220 ms), and a pool dropped from a game thread no longer
 // waits for the GPU (df_add outside a submission waits for every submission so far). An entry is taken only once the GPU has passed the submission open or next when
 // it was kept; the oldest the GPU is done with make room
-typedef struct { AHardwareBuffer *ahb; VkBuffer buf; VkDeviceMemory mem; uint64_t size, fence; } zcfree_t;
+typedef struct { AHardwareBuffer *ahb; VkBuffer buf; VkDeviceMemory mem; uint64_t size, fence; unsigned fd_index; } zcfree_t;
 enum { ZCF_N = 128 };
 #define ZCF_BYTES (384ull << 20)
 static zcfree_t g_zcf[ZCF_N]; static int g_nzcf; static uint64_t g_zcf_bytes; static pthread_mutex_t g_zcf_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -976,9 +985,9 @@ static int zcf_take(uint64_t size, zcfree_t *out) {
     pthread_mutex_unlock(&g_zcf_mu);
     return r;
 }
-static int zcf_put(AHardwareBuffer *ahb, VkBuffer buf, VkDeviceMemory mem, uint64_t size) {   // 1: kept (the caller frees nothing)
+static int zcf_put(AHardwareBuffer *ahb, VkBuffer buf, VkDeviceMemory mem, uint64_t size, unsigned fd_index) {   // 1: kept (the caller frees nothing)
     if (!zcf_on() || size > ZCF_BYTES / 4) return 0;
-    zcfree_t e = {ahb, buf, mem, size, mtl_last_fence() + 1}, old[ZCF_N]; int nold = 0;
+    zcfree_t e = {ahb, buf, mem, size, mtl_last_fence() + 1, fd_index}, old[ZCF_N]; int nold = 0;
     uint64_t done = vk_fence_done();
     pthread_mutex_lock(&g_zcf_mu);
     while (g_nzcf == ZCF_N || g_zcf_bytes + size > ZCF_BYTES) {   // the oldest the GPU is done with go
@@ -1012,14 +1021,20 @@ static slab_t *slab_new(int c) {   // a slab of class c, allocated and imported 
     if (sb * n < (2u << 20)) n = (uint32_t)((2u << 20) / sb); if (sb * n > (8u << 20)) n = (uint32_t)((8u << 20) / sb); if (n > SLAB_SLOTS) n = SLAB_SLOTS;
     uint64_t size = sb * n; slab_t *s = calloc(1, sizeof *s); if (!s) return NULL;
     s->slot_bytes = sb; s->nslot = s->nfree = n; s->fd = -1;
-    AHardwareBuffer_Desc d = {(uint32_t)size, 1, 1, AHARDWAREBUFFER_FORMAT_BLOB, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN | AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN | AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER, 0, 0, 0};
+    AHardwareBuffer_Desc d = {(uint32_t)size, 1, 1, AHARDWAREBUFFER_FORMAT_BLOB, g_pool_ahb_cpu | AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER, 0, 0, 0};
     if (AHardwareBuffer_allocate(&d, &s->ahb)) { free(s); return NULL; }
-    int sv[2], fds[16], nfd = -1;
-    if (!socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv)) {
-        if (!AHardwareBuffer_sendHandleToUnixSocket(s->ahb, sv[0])) nfd = recv_fds(sv[1], fds, 16);
-        close(sv[0]); close(sv[1]);
+    if (g_pool_ahb_probe_required) {
+        char why[160];
+        s->fd = vk_pool_ahb_data_fd(s->ahb, size, g_pool_ahb_cpu, NULL, why, sizeof why);
+        if (s->fd < 0) VKRED_ONCE(slab_ahb_fd, "hardware-buffer slab: %s", why);
+    } else {
+        int sv[2], fds[16], nfd = -1;
+        if (!socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv)) {
+            if (!AHardwareBuffer_sendHandleToUnixSocket(s->ahb, sv[0])) nfd = recv_fds(sv[1], fds, 16);
+            close(sv[0]); close(sv[1]);
+        }
+        if (nfd >= 1) { s->fd = fds[0]; for (int i = 1; i < nfd; i++) close(fds[i]); }
     }
-    if (nfd >= 1) { s->fd = fds[0]; for (int i = 1; i < nfd; i++) close(fds[i]); }
     s->map = s->fd >= 0 ? mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, s->fd, 0) : MAP_FAILED;
     VkAndroidHardwareBufferPropertiesANDROID ap = {VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID};
     VkExternalMemoryBufferCreateInfo eb = {VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, NULL, VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID};
@@ -1028,7 +1043,8 @@ static slab_t *slab_new(int c) {   // a slab of class c, allocated and imported 
     if (ok) {
         VkMemoryDedicatedAllocateInfo ded = {VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, NULL, VK_NULL_HANDLE, s->buf};
         VkImportAndroidHardwareBufferInfoANDROID imp = {VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID, &ded, s->ahb};
-        VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &imp, ap.allocationSize, vk_mem_type(ap.memoryTypeBits, 0, 0)};
+        BDA_ALLOC_FLAGS(&imp);
+        VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, bda_next, ap.allocationSize, vk_mem_type(ap.memoryTypeBits, 0, 0)};
         ok = !vkAllocateMemory(V.dev, &ai, NULL, &s->mem);
         if (ok && vkBindBufferMemory(V.dev, s->buf, s->mem, 0)) { vkFreeMemory(V.dev, s->mem, NULL); ok = 0; }
         if (!ok) vkDestroyBuffer(V.dev, s->buf, NULL);
@@ -1172,6 +1188,7 @@ static int pool_hostptr(vkpool_t *p, uint8_t *mem, uint64_t size) {   // the poo
 static int pool_zero_copy(vkpool_t *p, uint8_t *mem, uint64_t size) {
     if (V.has_svm && !pool_svm(p, mem, size)) return 0;
     if (V.has_hostptr && !pool_hostptr(p, mem, size)) return 0;
+    if (!g_pool_ahb_cpu) return -1;  // use the existing copied-pool fallback
     slab_t *sl; uint32_t si;
     if (slab_take(size, &sl, &si)) {
         uint64_t off = (uint64_t)si * sl->slot_bytes;
@@ -1181,32 +1198,47 @@ static int pool_zero_copy(vkpool_t *p, uint8_t *mem, uint64_t size) {
         mem_diag_zc(11, "mmap-fixed slab", size, "errno", errno); slab_give(sl, si, 0);   // (the anonymous pages are still there: a buffer of its own)
     }
     AHardwareBuffer_Desc d = {(uint32_t)size, 1, 1, AHARDWAREBUFFER_FORMAT_BLOB,
-        AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN | AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN | AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER, 0, 0, 0};
+        g_pool_ahb_cpu | AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER, 0, 0, 0};
     if (size > 0xffffffffull) { mem_diag_zc(0, "size", size, "limit", -1); return -1; }
     zcfree_t re; int reuse = zcf_take(size, &re);
     AHardwareBuffer *ahb = reuse ? re.ahb : NULL; int ar = reuse ? 0 : AHardwareBuffer_allocate(&d, &ahb);
     if (ar) { mem_diag_zc(1, "AHardwareBuffer_allocate", size, "return", ar); return -1; }
 #define ZC_DROP() do { if (reuse) zcf_free_now(&re); else AHardwareBuffer_release(ahb); } while (0)
-    int sv[2]; if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv)) {
-        mem_diag_zc(2, "socketpair", size, "errno", errno); ZC_DROP(); return -1; }
-    int fds[16], nfd = -1;
-    ar = AHardwareBuffer_sendHandleToUnixSocket(ahb, sv[0]);
-    if (!ar) { nfd = recv_fds(sv[1], fds, 16); if (nfd < 1) mem_diag_zc(4, "recv_fds", size, "return", nfd); }
-    else mem_diag_zc(3, "AHardwareBuffer_sendHandleToUnixSocket", size, "return", ar);
-    close(sv[0]); close(sv[1]);
-    if (nfd < 1) { ZC_DROP(); return -1; }
+    int fd = -1;
+    unsigned fd_index = reuse ? re.fd_index : 0;
+    if (g_pool_ahb_probe_required && !reuse) {
+        char why[160];
+        fd = vk_pool_ahb_data_fd(ahb, size, g_pool_ahb_cpu, &fd_index, why, sizeof why);
+        if (fd < 0) VKRED_ONCE(pool_ahb_fd, "hardware-buffer alias: %s", why);
+    } else {
+        int sv[2], fds[16], nfd = -1;
+        if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv)) {
+            mem_diag_zc(2, "socketpair", size, "errno", errno); ZC_DROP(); return -1; }
+        ar = AHardwareBuffer_sendHandleToUnixSocket(ahb, sv[0]);
+        if (!ar) {
+            nfd = recv_fds(sv[1], fds, 16);
+            if (nfd < 1) mem_diag_zc(4, "recv_fds", size, "return", nfd);
+        } else mem_diag_zc(3, "AHardwareBuffer_sendHandleToUnixSocket", size, "return", ar);
+        close(sv[0]); close(sv[1]);
+        for (int i = 0; i < nfd; i++) {
+            if ((unsigned)i == fd_index) fd = fds[i];
+            else close(fds[i]);
+        }
+    }
+    if (fd < 0) { ZC_DROP(); return -1; }
     // copy the pool's current contents into the buffer through a temporary mapping, then put the buffer's pages at the pool's address
-    uint8_t *tmp = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fds[0], 0);
+    uint8_t *tmp = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     int ok = tmp != MAP_FAILED;
     if (ok) {
         if (reuse) { memcpy(tmp, mem, size); g_zc_copied += size; } else copy_resident(tmp, mem, size);   // (a kept buffer holds its last pool's bytes: every page, not only the touched ones)
         munmap(tmp, size);
-        ok = mmap(mem, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fds[0], 0) == mem;
+        ok = mmap(mem, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0) == mem;
         if (!ok) mem_diag_zc(6, "mmap-fixed", size, "errno", errno);
     } else mem_diag_zc(5, "mmap-temporary", size, "errno", errno);
-    for (int i = 0; i < nfd; i++) close(fds[i]);
+    close(fd);
     if (!ok) { ZC_DROP(); return -1; }
 #undef ZC_DROP
+    p->ahb_fd_index = fd_index;
     if (reuse) { p->buf = re.buf; p->mem = re.mem; p->ahb = ahb; p->zero_copy = 1; p->gpu = buf_gpu_addr(re.buf); return 0; }   // imported already
     VkAndroidHardwareBufferPropertiesANDROID ap = {VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID};
     VkExternalMemoryBufferCreateInfo eb = {VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, NULL, VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID};
@@ -1220,9 +1252,18 @@ static int pool_zero_copy(vkpool_t *p, uint8_t *mem, uint64_t size) {
     VkImportAndroidHardwareBufferInfoANDROID imp = {VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID, bda_next, ahb};
     VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &imp, ap.allocationSize, vk_mem_type(ap.memoryTypeBits, 0, 0)};
     vk_mem_tag = "pool-zero-copy"; vr = vkAllocateMemory(V.dev, &ai, NULL, &p->mem); vk_mem_tag = NULL;
-    if (!vr) { vr = vkBindBufferMemory(V.dev, p->buf, p->mem, 0); if (vr) mem_diag_zc(10, "vkBindBufferMemory", size, "VkResult", vr); }
+    if (!vr) {
+        vr = vkBindBufferMemory(V.dev, p->buf, p->mem, 0);
+        if (vr) {
+            mem_diag_zc(10, "vkBindBufferMemory", size, "VkResult", vr);
+            vkDestroyBuffer(V.dev, p->buf, NULL);
+            p->buf = VK_NULL_HANDLE;
+            vkFreeMemory(V.dev, p->mem, NULL);
+            p->mem = VK_NULL_HANDLE;
+        }
+    }
     else mem_diag_zc(9, "vkAllocateMemory", size, "VkResult", vr);
-    if (vr) { vkDestroyBuffer(V.dev, p->buf, NULL); AHardwareBuffer_release(ahb); return -2; }
+    if (vr) { if (p->buf) vkDestroyBuffer(V.dev, p->buf, NULL); p->buf = VK_NULL_HANDLE; AHardwareBuffer_release(ahb); return -2; }
     p->ahb = ahb; p->zero_copy = 1; p->gpu = buf_gpu_addr(p->buf);
     return 0;
 }
@@ -1244,13 +1285,29 @@ static int pool_fd(const vkpool_t *p, int *own) {
     *own = 0;
     if (!p->zero_copy) return -1;
     if (p->slab) return ((slab_t *)p->slab)->fd;
-    int sv[2], fds[16], nfd = -1; if (!p->ahb || socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv)) return -1;
-    if (!AHardwareBuffer_sendHandleToUnixSocket(p->ahb, sv[0])) nfd = recv_fds(sv[1], fds, 16);
-    close(sv[0]); close(sv[1]);
-    for (int k = 1; k < nfd; k++) close(fds[k]);
-    if (nfd < 1) return -1;
-    *own = 1; return fds[0];
+    if (!p->ahb) return -1;
+    int fds[16], nfd = vk_pool_ahb_handle_fds(p->ahb, fds, 16);
+    int fd = -1;
+    for (int i = 0; i < nfd; i++) {
+        if ((unsigned)i == p->ahb_fd_index) fd = fds[i];
+        else close(fds[i]);
+    }
+    *own = fd >= 0;
+    return fd;
 }
+static void pool_ahb_init(int supported) {
+    g_pool_ahb_probe_required = 1;
+    g_pool_ahb_cpu = 0;
+    char why[512] = "driver lacks the required Android buffer extensions";
+    if (supported) {
+        PFN_vkGetPhysicalDeviceExternalBufferProperties external =
+            (PFN_vkGetPhysicalDeviceExternalBufferProperties)p_vkGetInstanceProcAddr(V.inst, "vkGetPhysicalDeviceExternalBufferProperties");
+        vk_pool_ahb_probe(vkGetDeviceProcAddr, external, V.pd, V.dev, &V.mem, V.qf,
+                          POOL_USAGE, &g_pool_ahb_cpu, why, sizeof why);
+    }
+    VKLOG("Mali guest pool memory: %s (%s)", g_pool_ahb_cpu ? "hardware-buffer alias" : "copied pools", why);
+}
+
 // A zero-copy pool's dma-buf mapped again over [mem, mem+len) in one piece per chunk, read-only (nvn_dirty_defrag: the mappings its protection split never merge), but for
 // the pools inside it, whose pages stay their own. 0 = done
 int vk_pool_remap_ro(void *mem, size_t len) {
@@ -1497,7 +1554,7 @@ void mtl_pool_del(const void *mem) {
         free(p.baseline);
         { void vk_tbuf_drop_pool(uint64_t); vk_tbuf_drop_pool(p.serial); }   // the texel buffer views over its buffer (gfx_vk_tex.c), before the buffer itself goes or is kept
         if (p.slab) slab_give(p.slab, p.slot, mtl_last_fence() + 1);   // the slot goes back to its slab (the GPU may still read it until that submission is done)
-        else if (p.buf && !(p.zero_copy && p.ahb && zcf_put(p.ahb, p.buf, p.mem, p.hi - p.lo))) {   // (kept for the next pool of its size; a lazy pool never backed has no buffer)
+        else if (p.buf && !(p.zero_copy && p.ahb && zcf_put(p.ahb, p.buf, p.mem, p.hi - p.lo, p.ahb_fd_index))) {   // (kept for the next pool of its size; a lazy pool never backed has no buffer)
             vk_defer_free_buffer(p.buf, p.mem);   // the AHardwareBuffer goes with the imported memory's last reference
             if (p.ahb) AHardwareBuffer_release(p.ahb);
         }

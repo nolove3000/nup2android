@@ -1,5 +1,5 @@
 # porter/adb.py without a device: the shell's answers are made up (python -m unittest discover tests).
-import hashlib, os, shlex, shutil, subprocess, sys, tarfile, tempfile, unittest
+import hashlib, json, os, shlex, shutil, subprocess, sys, tarfile, tempfile, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -39,6 +39,23 @@ class RemoteSizes(unittest.TestCase):
             self.FakeAdb('5 ./a\nfind: exec stat: Argument list too long\n7 ./d\nrc=1\n').remote_sizes('/sdcard/x')
         with self.assertRaisesRegex(AdbError, 'no exit status'):   # cut short
             self.FakeAdb('5 a\n7 d\n').remote_sizes('/sdcard/x')
+
+
+class BcTextures(unittest.TestCase):
+    def test_vulkan_feature_precedes_vendor_guess(self):
+        adb = Adb('adb')
+        for first, second in ((1.0, 0.0), (0.0, 1.0)):
+            report = {'devices': [{'features': {'textureCompressionBC': value}} for value in (first, second)]}
+            with mock.patch.object(adb, 'shell', return_value=json.dumps(report)), mock.patch.object(adb, 'gpu') as gpu:
+                self.assertIs(adb.bc_textures(), bool(first))
+                gpu.assert_not_called()
+
+    def test_older_android_keeps_vendor_fallback(self):
+        adb = Adb('adb')
+        with mock.patch.object(adb, 'shell', return_value='Unknown command: vkjson'):
+            for vendor, expected in (('Mali-G710', False), ('Adreno 830', True), ('', None)):
+                with mock.patch.object(adb, 'gpu', return_value=vendor):
+                    self.assertIs(adb.bc_textures(), expected)
 
 
 class SameVolume(unittest.TestCase):   # /sdcard is a symlink: stat must follow it (-L), or it gives the root file system's device number

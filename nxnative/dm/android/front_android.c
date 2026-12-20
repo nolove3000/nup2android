@@ -1973,9 +1973,17 @@ static void *gpu_floor_thread(void *vm) {
     // A game started again right after it was killed: the killed one's watcher (below, floor_change) writes the previous floor back within 2 s of the kill. Setting ours
     // before that took the killed game's floor for the device's own and left the device there for good (Odin 3, 2026-11-16: 1100 MHz at the launcher after test runs)
     sleep(4);
-    floor_clocks(); ceil_change(1); floor_change(1); refresh_set(1);
-    if (g_fl_auto < 0) { const char *e = getenv("DM_GPU_FLOOR_AUTO"); g_fl_auto = e && atoi(e) > 0;
-        if (g_fl_auto) LOG("GPU clock floor: follows the load (DM_GPU_FLOOR_AUTO), from the floor above down to %d %% of the top clock", AUTO_LOW_PCT); }
+    struct stat clock_node;
+    const int has_kgsl_clock = stat(GPU_MIN_FREQ, &clock_node) == 0 || errno != ENOENT;
+    if (has_kgsl_clock) {
+        floor_clocks(); ceil_change(1); floor_change(1);
+        if (g_fl_auto < 0) { const char *e = getenv("DM_GPU_FLOOR_AUTO"); g_fl_auto = e && atoi(e) > 0;
+            if (g_fl_auto) LOG("GPU clock floor: follows the load (DM_GPU_FLOOR_AUTO), from the floor above down to %d %% of the top clock", AUTO_LOW_PCT); }
+    } else {
+        g_fl_auto = 0;
+        LOG("GPU clock controls unavailable: the device has no KGSL clock node");
+    }
+    refresh_set(1);
     pthread_mutex_lock(&g_fl_mu); g_fl_have = 1; pthread_cond_broadcast(&g_fl_cv);
     for (;;) {
         while (g_fl_want == g_fl_have && g_fl_pick == g_fl_picked) {
@@ -1984,7 +1992,7 @@ static void *gpu_floor_thread(void *vm) {
             if (pthread_cond_timedwait(&g_fl_cv, &g_fl_mu, &ts)) { pthread_mutex_unlock(&g_fl_mu); floor_auto(); pthread_mutex_lock(&g_fl_mu); }
         }
         int want = g_fl_want, pick = g_fl_pick, chose = pick != g_fl_picked; pthread_mutex_unlock(&g_fl_mu);
-        if (chose && want) { ceil_change(0); floor_change(0); }
+        if (has_kgsl_clock && chose && want) { ceil_change(0); floor_change(0); }
         if (g_gpu_ceil_via && g_gpu_ceil_hz && want && !g_gpu_ceil_on) { if (ceil_set(g_gpu_ceil_via)) LOG("[RED] GPU max clock %ld Hz: setting it again after the background failed", g_gpu_ceil_hz); else g_gpu_ceil_on = 1; }
         if (g_gpu_floor_via && g_gpu_floor_hz && want && !g_gpu_floor_on) { if (floor_set(g_gpu_floor_via)) LOG("[RED] GPU clock floor %ld Hz: setting it again after the background failed", g_gpu_floor_hz); else g_gpu_floor_on = 1; }
         else if (!want) { ceil_back(); floor_back(); }

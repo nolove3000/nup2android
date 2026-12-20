@@ -69,7 +69,7 @@ int main(void) {
         src = (Path(__file__).resolve().parents[1] / 'nxnative/dm/android/gfx_vk_core.c').read_text(encoding='utf-8')
         helpers = src[src.index('// DM_VK_MEM_DIAG'):src.index('\nuint32_t vk_mem_type')]
         # pool_zero_copy takes a slab slot and, failing that, a kept buffer of the same size (the zcf cache): both, beside the logging
-        helpers += src[src.index('typedef struct { AHardwareBuffer *ahb; VkBuffer buf; VkDeviceMemory mem; uint64_t size, fence; } zcfree_t;'):src.index('// Small pools take a slot of a slab')]
+        helpers += src[src.index('typedef struct { AHardwareBuffer *ahb; VkBuffer buf; VkDeviceMemory mem;'):src.index('// Small pools take a slot of a slab')]
         helpers += src[src.index('#define SLAB_POOL_MAX'):src.index('// Zero copy: the pages of')]
         # the device-address chain and address every backing takes (zero for a device without the feature), and the copy into a fresh buffer's pages
         helpers = src[src.index('#define BDA_ALLOC_FLAGS'):src.index('static VkResult pool_copied_alloc(')] + src[src.index('static uint64_t g_zc_copied'):src.index('// Freed zero-copy pools')] + helpers
@@ -103,8 +103,10 @@ typedef struct { uint32_t width, height, layers, format; uint64_t usage; uint32_
 #define AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER 16777216
 #define POOL_USAGE VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
 struct slab_t;   // SLABS below defines it
-typedef struct { VkBuffer buf; VkDeviceMemory mem; AHardwareBuffer *ahb; int zero_copy; uint64_t boff, gpu; struct slab_t *slab; uint32_t slot; } vkpool_t;
+typedef struct { VkBuffer buf; VkDeviceMemory mem; AHardwareBuffer *ahb; int zero_copy; uint64_t boff, gpu; struct slab_t *slab; uint32_t slot, ahb_fd_index; } vkpool_t;
 static struct { VkDevice dev; int has_bda, has_svm, has_hostptr; } V;
+static uint64_t g_pool_ahb_cpu = AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN | AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN;
+static int g_pool_ahb_probe_required, multi_fd;
 static int pagemap_fd(void) { return -1; }
 static int pool_svm(vkpool_t *p, void *m, size_t s) { (void)p; (void)m; (void)s; return -1; }
 static int pool_hostptr(vkpool_t *p, void *m, size_t s) { (void)p; (void)m; (void)s; return -1; }
@@ -124,6 +126,7 @@ static void log_message(const char *fmt, ...) {
     va_list a; va_start(a, fmt); vsnprintf(last, sizeof last, fmt, a); va_end(a); messages++;
 }
 #define VKLOG(...) log_message(__VA_ARGS__)
+#define VKRED_ONCE(id, ...) VKLOG(__VA_ARGS__)
 static void nvn_dirty_stats(uint64_t *f, uint64_t *p) { *f = 7; *p = 3; }
 static int AHardwareBuffer_allocate(const AHardwareBuffer_Desc *d, AHardwareBuffer **out) {
     assert(d->format == AHARDWAREBUFFER_FORMAT_BLOB && d->width == 64);
@@ -139,11 +142,21 @@ static int mock_socketpair(int family, int type, int protocol, int *sv) {
 static int AHardwareBuffer_sendHandleToUnixSocket(AHardwareBuffer *a, int fd) {
     assert(a && fd == 10); return failure == 3 ? -EINVAL : 0;
 }
-static int recv_fds(int fd, int *fds, int cap) { assert(fd == 11 && cap == 16); fds[0] = 12; return failure == 4 ? -1 : 1; }
-static int mock_close(int fd) { assert(fd >= 10 && fd <= 12); closed++; return 0; }
+static int recv_fds(int fd, int *fds, int cap) {
+    assert(fd == 11 && cap == 16);
+    fds[0] = 12;
+    fds[1] = 13;
+    return failure == 4 ? -1 : multi_fd ? 2 : 1;
+}
+static int vk_pool_ahb_data_fd(AHardwareBuffer *ahb, size_t size, uint64_t cpu, unsigned *index, char *why, size_t n) {
+    assert(ahb && size == 64 && cpu == 0x22 && why && n);
+    if (index) *index = 1;
+    return 13;
+}
+static int mock_close(int fd) { assert(fd >= 10 && fd <= 13); closed++; return 0; }
 #define close mock_close
 static void *mock_mmap(void *addr, size_t n, int prot, int flags, int fd, off_t off) {
-    assert(n == 64 && prot == (PROT_READ | PROT_WRITE) && fd == 12 && off == 0);
+    assert(n == 64 && prot == (PROT_READ | PROT_WRITE) && fd == (multi_fd ? 13 : 12) && off == 0);
     if (failure == (addr ? 6 : 5)) { errno = EACCES; return MAP_FAILED; }
     assert(flags == (addr ? MAP_SHARED | MAP_FIXED : MAP_SHARED)); return addr ? addr : temporary;
 }
@@ -187,6 +200,20 @@ int main(void) {
     assert(pool_zero_copy(&p, memory, 64) == 0 && p.zero_copy && p.ahb);
     assert(closed == 3 && released == 0 && destroyed == 0 && memcmp(memory, temporary, 64) == 0);
     assert(!p.gpu && !vk_mem_tag && g_zc_copied + g_zc_skipped - moved == 64);   // (the tag is cleared after the import's allocation; the pool's 64 bytes are all accounted)
+    g_pool_ahb_probe_required = 1;
+    g_pool_ahb_cpu = 0;
+    vkpool_t mali = {0};
+    assert(pool_zero_copy(&mali, memory, 64) == -1 && !mali.ahb && !mali.zero_copy);
+    g_pool_ahb_cpu = 0x22;
+    multi_fd = 1;
+    closed = 0;
+    assert(pool_zero_copy(&mali, memory, 64) == 0 && mali.ahb_fd_index == 1 && closed == 1);
+    assert(zcf_put(mali.ahb, mali.buf, mali.mem, 64, mali.ahb_fd_index));
+    g_zcf[0].fence = 0;
+    vkpool_t regrown = {0};
+    closed = 0;
+    assert(pool_zero_copy(&regrown, memory, 64) == 0);
+    assert(regrown.buf == mali.buf && regrown.ahb_fd_index == 1 && closed == 4);
     uint64_t t = mem_diag_ns(); mem_diag_note(1, t, 1048576);
     assert(strstr(last, "cpu-to-gpu: last 1.00 ms / 1.00 MiB, mean 1.00 ms / 1.00 MiB (1 calls)"));
     assert(strstr(last, "fault-released-pages=7 prep-pages=3"));

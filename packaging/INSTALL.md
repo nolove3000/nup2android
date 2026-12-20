@@ -3,8 +3,23 @@
 nup2android ports your own Nintendo Switch games to Android. This folder is the whole app: there is nothing to install with pip, and you need no programming. You need:
 
 - a Windows PC, a Mac with Apple silicon (M1 or later), or a Linux PC (x64 or ARM; Ubuntu 24.04, Debian 13 or a similarly recent distribution), with about 30 GB free (the tools take 4 GB, a port about twice the game's size);
-- an Android device whose GPU is an **Adreno** (Snapdragon) or **Xclipse** (Exynos 2200 and later). Mali and PowerVR GPUs cannot run these games;
+- an Android device whose GPU is an **Adreno** (Snapdragon) or **Xclipse** (Exynos 2200 and later). The XRING O3 stock Mali driver has [experimental support](#experimental-xring-o3-support);
 - the game as one **NUP container** (a `.nup` file holding the base game, its update and DLC, already plain), made from your own Switch's game. The tool reads no other format: it has no keys and decrypts nothing, so NSP, XCI, NSZ and XCZ files are refused.
+
+## Experimental XRING O3 support
+
+Set **Vulkan driver** to `system` in the Port tab. For a side-by-side
+Donkey Kong Bananza test, use the stock Mali driver and a separate package:
+
+```sh
+python3 -m porter port /path/to/your/game.nup -p v458752 \
+  --vulkan-driver system --package org.nx2a.o3.bananza
+```
+
+The Xiaomi M367FC stock Mali-G2-Ultra-NX driver passed bidirectional
+CPU/GPU memory checks with the runtime's selected buffer usage. The installer
+checks Vulkan's BC texture feature when Android reports it. See the
+[Android memory notes](../nxnative/docs/reference/memory.md#hardware-buffer-aliases-on-mali).
 
 ## 1. Start the app
 

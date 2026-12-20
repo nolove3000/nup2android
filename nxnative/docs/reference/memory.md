@@ -2,6 +2,15 @@
 
 The guest address space, heaps, pools, virtual address memory and the allocators games bring. Each entry: symptom, cause, fix, the games it was found on. The [symptom index](../agents/symptoms.md) lists every symptom.
 
+## Android guest pools
+
+### Hardware-buffer aliases on Mali
+
+- **Symptom:** on the XRING O3, the Vulkan queue reads stale guest-pool bytes through an Android hardware buffer allocated for frequent CPU access.
+- **Cause:** Mali's hardware-buffer layout and CPU cache policy depend on the allocation's CPU-usage flags. Mapping a handle descriptor checks whether it is mappable. The mapping and Vulkan import alone do not establish CPU/GPU visibility through that alias.
+- **Fix:** before starting replay on Mali, try each CPU-usage mode with the same Vulkan buffer usage as a real pool. Use the mode that survives fixed-address mapping, page protection and repeated copies in both directions. Find the data descriptor of each fresh hardware buffer and retain its index for pool reuse and remapping. If neither mode passes, use the existing copied-pool fallback. The probe comes from [Swap2-Native's O3 branch](https://github.com/nolove3000/Swap2-Native/tree/o3/android).
+- **Found on:** Xiaomi M367FC, XRING O3, stock Mali-G2-Ultra-NX MC16, Vulkan 1.4.345. With shader device addresses and transform feedback enabled, CPU use often failed the first copy and CPU use rarely passed all eight copies.
+
 ## Guest layout
 
 ### The Mac's alias region is the Switch's 64 GB

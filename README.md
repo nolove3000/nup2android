@@ -52,7 +52,7 @@ Only your own dumps can be ported: this repository holds no game files, keys or 
 
 ## Games
 
-These games play on Android. Tested on a Lenovo Legion Y700 (Snapdragon 8 Elite, Adreno 830), unless a game names another device. The device's GPU must read BC-compressed textures (Adreno, Xclipse; not Mali or PowerVR).
+These games play on Android. Tested on a Lenovo Legion Y700 (Snapdragon 8 Elite, Adreno 830), unless a game names another device. Adreno and Xclipse are the established targets. See [experimental XRING O3 support](packaging/INSTALL.md#experimental-xring-o3-support) for the stock Mali driver.
 
 | | |
 |:---:|:---:|

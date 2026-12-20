@@ -2,7 +2,7 @@
 # devices (a 6 GB RomFS), so small files go in batches (tar archives of up to 64 MB when there are many) and big files in 64 MB pieces that the device joins; a rerun resumes (files already at their size are skipped,
 # pieces are kept if their checksums match). The port's own outputs are also compared by MD5: a rewriter cut changes a module without changing its size, and Unpacking's sdk cuts never
 # reached the device until they were. Pushes use -Z: compressing them took adbd down.
-import contextlib, hashlib, os, re, shlex, shutil, subprocess, tarfile, tempfile, time
+import contextlib, hashlib, json, os, re, shlex, shutil, subprocess, tarfile, tempfile, time
 from pathlib import Path
 
 
@@ -99,7 +99,15 @@ class Adb:
         return out[len('GLES:'):].strip() if out.startswith('GLES:') else ''
 
     def bc_textures(self):
-        """Whether the GPU samples BC-compressed textures (the Switch's format, profile key requires bcn): Adreno and Xclipse do, Mali and PowerVR do not; None when unknown"""
+        """Whether the first Vulkan physical device supports BC textures, or None when unknown."""
+        try:
+            report = self.shell('cmd gpu vkjson', check=False, timeout=10, retries=1)
+            supported = json.loads(report)['devices'][0]['features']['textureCompressionBC']
+            if supported in (0, 1):   # vkjson serializes VkBool32 as a number on some Android builds
+                return bool(supported)
+        except (AdbError, ValueError, KeyError, IndexError, TypeError):
+            pass   # some Android builds do not expose vkjson to the shell
+        # Older devices without a Vulkan report keep the vendor heuristic.
         g = self.gpu().lower()
         if any(v in g for v in ('adreno', 'xclipse', 'nvidia')): return True
         if any(v in g for v in ('mali', 'powervr', 'immortalis')): return False
