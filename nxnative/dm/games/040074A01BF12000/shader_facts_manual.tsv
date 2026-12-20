@@ -1,0 +1,6 @@
+# Hand-written translation facts merged into shader_facts.tsv by shader_split.py.
+# SilverStarMaterial skinning variants: the game binds R8_UINT or RGBA8_UINT for these bone indices.
+# Bit-casting an index to int for the bone-table offset does not make the vertex format signed.
+37477e30ec0d2d9c	{"attr":{"6":"uint"}}
+401f9eab6b4a9d8b	{"attr":{"6":"uint","7":"uint"}}
+b79b5fab61da067c	{"attr":{"6":"uint","7":"uint"}}

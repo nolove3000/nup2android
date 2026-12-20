@@ -42,6 +42,7 @@
 33c8539a89923731	{"local":[32,1,1],"shared":0}
 35e1c14750d34a0e	{"local":[32,1,1],"shared":0}
 37333ff6486e7558	{"local":[32,1,1],"shared":0}
+37477e30ec0d2d9c	{"attr":{"6":"uint"}}
 383b40e3cfa45eb2	{"local":[4,16,1],"shared":0}
 3863153313697ec0	{"local":[4,16,1],"shared":0}
 38fc0d91dc3dc7eb	{"local":[16,16,1],"shared":0}
@@ -51,6 +52,7 @@
 3b716012fcd10575	{"local":[128,1,1],"shared":9648}
 3ca4f5599fb14249	{"local":[32,1,1],"shared":0}
 3fa373b0337cd46a	{"local":[4,4,4],"shared":2304}
+401f9eab6b4a9d8b	{"attr":{"6":"uint","7":"uint"}}
 42284034aaeeddad	{"local":[4,16,1],"shared":0}
 440c67c220b257ef	{"local":[1,1,1],"shared":0}
 446761e211ec30d8	{"local":[128,1,1],"shared":10896}
@@ -140,6 +142,7 @@ afbbe61b2918abf4	{"local":[32,1,1],"shared":0}
 b141b821bf9d2ee0	{"local":[32,1,1],"shared":0}
 b41c7f3586c44678	{"local":[64,1,1],"shared":0}
 b601e5a9bfd4ada8	{"local":[1024,1,1],"shared":0}
+b79b5fab61da067c	{"attr":{"6":"uint","7":"uint"}}
 b7b1ac44149b3b60	{"local":[64,1,1],"shared":0}
 ba3faddf2d6c1b5b	{"local":[64,1,1],"shared":0}
 bad563d5c60d086e	{"local":[1,1,1],"shared":0}

@@ -527,6 +527,10 @@ def int_inputs(spv):
 
     # The translator can spill an input component into a uniquely assigned function local before using it as an index.
     # Follow that copy only when the pointer never escapes and no other store can change the value.
+    def operands(op, a):
+        # OpExtInst's instruction number is a literal, e.g. GLSL.std.450 Fma is 50.
+        return a[:3] + a[4:] if op == 12 else a
+
     stores, local_reads, unsafe = {}, collections.defaultdict(list), set()
     for op, a in body:
         if op == 61:   # OpLoad
@@ -537,7 +541,7 @@ def int_inputs(spv):
         elif op == OP_VARIABLE:
             unsafe.update(locals_.intersection(a[3:]))   # a local used as another variable's initializer
         elif op not in (5, 6, 71, 72):
-            unsafe.update(locals_.intersection(a))
+            unsafe.update(locals_.intersection(operands(op, a)))
     copies = collections.defaultdict(list)
     for dest, value in stores.items():
         if dest not in unsafe: copies[value].extend(local_reads[dest])
@@ -552,7 +556,7 @@ def int_inputs(spv):
     for op, a in body:
         if op in (61, 65, 83): continue   # loads, access chains and SSA copies
         if op == 62 and a[0] in stores and a[0] not in unsafe: continue   # uses were followed through the local
-        ops = a[2:] if op == 124 else a   # OpBitcast: result type, result, operand
+        ops = a[2:] if op == 124 else operands(op, a)   # OpBitcast: result type, result, operand
         for x in ops:
             if x not in loads: continue
             if op == 124 and a[0] in signed:
@@ -617,7 +621,7 @@ def main():
                 batch_errors.update(dict.fromkeys(ch, error))
     print(f'translating {len(keys)} shaders in {min(a.jobs, len(keys))} batches ...', flush=True)
     translate(keys)
-    # second pass (as the Mac chain's dmsh_build.py finish): vertex shaders with inputs used only as integers, translated again with those inputs reported as uint (int_inputs)
+    # second pass (as the Mac chain's dmsh_build.py finish): vertex shaders with inputs used only as integers, translated again with those inputs reported as integers (int_inputs)
     again = []
     for k in keys:
         if stages[k] != 'vs' or k in failures: continue

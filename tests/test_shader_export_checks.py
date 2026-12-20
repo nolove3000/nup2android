@@ -62,6 +62,9 @@ class IntegerInputs(unittest.TestCase):
         self.assertEqual(int_inputs(shader([(62, 65, 30)])), {})  # a second store
         self.assertEqual(int_inputs(shader([(83, 5, 60, 65)])), {})  # an aliased pointer
         self.assertEqual(int_inputs(shader([(129, 1, 60, 30, 30)])), {})  # a float use
+        self.assertEqual(int_inputs(shader([(12, 1, 60, 70, 65, 80)])), {'6': 'sint'})  # an opcode literal matching the local
+        self.assertEqual(int_inputs(shader([(12, 1, 60, 70, 30, 80)])), {'6': 'sint'})  # an opcode literal matching the input load
+        self.assertEqual(int_inputs(shader([(12, 1, 60, 70, 30, 30)])), {})  # the actual input is still a float argument
 
 
 class ExportChecks(unittest.TestCase):
