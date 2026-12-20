@@ -4,6 +4,7 @@
 //   window origin upper-left; depth is not rewritten (z goes out unchanged, NVN's near=0 convention). A game's depth convention is runtime state (nvnDeviceSetDepthMode: Mario / Metroid etc. keep the default near=-w, the GL convention;
 //   Link's Awakening / 13 Sentinels / Engage set near=0), so dmsh_build.py adds the GL rewrite z' = z/2 + w/2 in the MSL as two entry points, main0 (rewritten, GL) and main0_z (unchanged, near=0), and the host picks by the game's convention.
 //   This used to rewrite for GL always: a near=0 game's depth was squeezed into 0.5..1, and effects that turn depth into distance (Link's Awakening's outdoor depth of field blurring the whole screen, occlusion) were all wrong.
+//   Android can opt into the GL depth rewrite for a game that uses GL clip space on a driver without depth clip control.
 // Usage: dmsh_xlate <job.json> <output dir>
 //   Job: [{ "key", "stage": "vs|ps|cs", "code": machine code file (graphics = 0x50-byte SPH + instructions, compute = instructions),
 //           "arch": "sm86" for Ampere code (NVN2, Switch 2: a 0x80-byte SPH and 128-bit instructions; absent = Maxwell),
@@ -178,8 +179,9 @@ static class SwshXlate
             if (_job["fout"] is JsonObject f) foreach (var kv in f) fout[int.Parse(kv.Key)] = Attr((string)kv.Value);
             // control +0x718 (dmsh_build.py job_for; the Android pipeline's shader_vk.py job_for): [[early_fragment_tests]] in the MSL / layout(early_fragment_tests) in the GLSL, as NVN sets FORCE_EARLY_FRAGMENT_TESTS for it
             bool earlyZ = _job["early_fragment_tests"] is JsonNode ez && (bool)ez;
+            bool depthRemap = _job["depth_remap"] is JsonNode dr && (bool)dr;
             return new GpuGraphicsState(earlyZ, _job["geometry_topology"] is JsonNode gt ? (InputTopology)(int)gt : _job["gs_input"] is JsonNode gi ? (InputTopology)(int)gi : InputTopology.Triangles, false, TessPatchType.Triangles, TessSpacing.EqualSpacing,
-                false, false, false, false /* depth not rewritten: dmsh_build.py adds the GL entry point (see the file header) */, false, 1f, AlphaTestOp.Always, 0f, attr, false, fout, false,
+                false, false, false, depthRemap, false, 1f, AlphaTestOp.Always, 0f, attr, false, fout, false,
                 false /* no Y flip */, true /* origin upper-left */, false);
         }
         // Job "xfb" (the Android chain, shader_vk.py xfb_layout; Vulkan captures natively with VK_EXT_transform_feedback): per feedback buffer {"stride", "words"}, words = the output word

@@ -47,6 +47,7 @@ class ExportChecks(unittest.TestCase):
         self.report = self.root / 'report.json'; self.stage = 'cs'; self.calls = 0
         self.behavior = 'ok'; self.reflect = True; self.second_shader = False; self.bad_resource = None
         self.jobs = 1; self.bad_key = None; self.log = io.StringIO(); self.bindings = []
+        self.depth_remap = False
         (self.root / 'pkg').mkdir()
 
     def translate(self, argv, **kwargs):
@@ -55,6 +56,7 @@ class ExportChecks(unittest.TestCase):
         if affected and self.behavior == 'launch-failed': raise OSError('translator unavailable')
         bad = 0
         for job in jobs:
+            self.assertIs(job.get('depth_remap', False), self.depth_remap)
             broken = self.bad_key is None or job['key'] == self.bad_key
             if self.behavior == 'partial' and job['key'].endswith('2'): bad += 1; continue
             if broken and self.behavior in ('process-failed', 'crash-after-output'): bad += 1; continue
@@ -80,7 +82,7 @@ class ExportChecks(unittest.TestCase):
                    tempfile=tempfile, subprocess=subprocess, dmsv=dmsv, Path=Path, re=re,
                    shader_products=products, GAME=game, MAP=str(table), XLATE_DLL='translator.dll',
                    a=SimpleNamespace(pkg=str(self.root/'pkg'), out=str(self.out), capture=None, keys='',
-                                     jobs=self.jobs, dotnet='dotnet', zstd=0, report=str(self.report)),
+                                     jobs=self.jobs, dotnet='dotnet', zstd=0, report=str(self.report), depth_remap=self.depth_remap),
                    STAGES={'vs': 0, 'cs': 5}, kinds_all=collections.Counter(),
                    captured=lambda _: {}, records=lambda _: [b'fixture'],
                    job_for=lambda key, stage, rec, w: ({'key': key, 'attr': {}}, b''),
@@ -97,6 +99,13 @@ class ExportChecks(unittest.TestCase):
         exec(compile(ast.Module(body=nodes, type_ignores=[]), str(source), 'exec'), env)
         with mock.patch.dict(os.environ, {'WORK': str(self.root)}), mock.patch.object(subprocess, 'run', side_effect=self.translate), contextlib.redirect_stdout(self.log):
             env['main']()
+
+    def test_depth_remap_reaches_translator(self):
+        self.stage = 'vs'
+        self.depth_remap = True
+        self.run_export()
+        self.assertGreater(self.calls, 0)
+        self.assertEqual(json.loads(self.report.read_text())['failed'], [])
 
     def test_normal_per_shader_failure_keeps_best_effort_export(self):
         self.behavior = 'partial'; self.second_shader = True

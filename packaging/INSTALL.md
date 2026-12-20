@@ -8,17 +8,21 @@ nup2android ports your own Nintendo Switch games to Android. This folder is the 
 
 ## Experimental XRING O3 support
 
-Set **Vulkan driver** to `system` in the Port tab. For a side-by-side
-Donkey Kong Bananza test, use the stock Mali driver and a separate package:
+To build Donkey Kong Bananza on the Port tab, set **Vulkan driver** to `system`
+and enable **Remap GL clip depth (Bananza on XRING O3)**. For a side-by-side
+install from the command line, choose a separate package:
 
 ```sh
 python3 -m porter port /path/to/your/game.nup -p v458752 \
-  --vulkan-driver system --package org.nx2a.o3.bananza
+  --vulkan-driver system --vulkan-depth-remap --package org.nx2a.o3.bananza
 ```
 
 The Xiaomi M367FC stock Mali-G2-Ultra-NX driver passed bidirectional
-CPU/GPU memory checks with the runtime's selected buffer usage. The installer
-checks Vulkan's BC texture feature when Android reports it. See the
+CPU/GPU memory checks with the runtime's selected buffer usage. Its Vulkan
+driver lacks depth clip control. Remapping the game's GL clip range in the
+shaders restores the picture. Use this option for games that draw with GL clip
+depth. For profiles that require BC textures, the installer checks Vulkan's BC
+texture feature when Android reports it. See the
 [Android memory notes](../nxnative/docs/reference/memory.md#hardware-buffer-aliases-on-mali).
 
 ## 1. Start the app

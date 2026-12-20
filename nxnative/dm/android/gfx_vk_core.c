@@ -720,6 +720,11 @@ void vk_init(void) {
     V.has_custom_border = fcb.customBorderColors && has_ext(ex, ne, "VK_EXT_custom_border_color");
     V.has_robust2 = fr2.nullDescriptor && has_ext(ex, ne, "VK_EXT_robustness2");
     V.has_depth_clip_ctl = fdc.depthClipControl && has_ext(ex, ne, "VK_EXT_depth_clip_control");
+    const char *depth_remap = getenv("DM_VK_SHADER_DEPTH_REMAP");
+    if (depth_remap && *depth_remap == '1') {
+        V.has_depth_clip_ctl = 0;
+        VKLOG("clip depth: the shader bundle converts [-w, w] to [0, w]");
+    }
     // per-vertex fragment inputs (SPIR-V PerVertexKHR): the translator's LDTRAM (Ampere, NVN2) output needs them; the stock Adreno driver has the extension, Turnip has not
     V.has_barycentric = fbc.fragmentShaderBarycentric && has_ext(ex, ne, "VK_KHR_fragment_shader_barycentric");
     { const char *e = getenv("DM_VK_COMP_CTL"); V.has_comp_ctl = ficc.imageCompressionControl && has_ext(ex, ne, "VK_EXT_image_compression_control") && !(e && *e == '0'); }

@@ -52,6 +52,7 @@ class Options:
     romfs_at: str = None               # with install: the folder on the device the app reads the RomFS from (porter/install.py), 'app' for its files folder; None: as the device has it
     romfs_push: bool = False           # with romfs_at: push the pack's RomFS into that folder first
     jobs: int = field(default_factory=lambda: os.cpu_count() or 8)
+    vulkan_depth_remap: bool = False   # convert a GL-depth game's Vulkan shaders for devices without depth clip control
 
 
 # --vulkan-driver: libadrenotools and its hooks (dm/android/build.py --adrenotools, from dm/third_party/libadrenotools), which load the driver for the app
@@ -793,7 +794,7 @@ class Port:
         def input_key():
             return nsp.fingerprint(nsp.package_key(pkg), ('files', [DM / 'android/tools' / name for name in ('shader_vk.py', 'dmsv.py', 'shader_products.py', 'shader_meshwrap.py', 'shader_pvgs.py', 'shader_padwave.py')] + nsp.tool_files(NXNATIVE)),
                                    ('files', nsp.profile_files(self.g)), xkey, product_cache.inventory(Path(xlate).parent),
-                                   ('files', sorted(cap.glob('*.bin'))))
+                                   ('files', sorted(cap.glob('*.bin'))), self.o.vulkan_depth_remap)
         key = input_key()
         published_report = Path(str(self.dmsv) + '.report.json')
         if (note := product_cache.reused(kf, key, self.dmsv, companions=(published_report,))) is not None:
@@ -803,7 +804,8 @@ class Port:
         def line(s):
             if m := re.match(r'(translating|compressing) (\d+) shaders', s): PROG.set(step=f'{m.group(1)} {int(m.group(2)):,} shaders')   # compressing: the bundle's SPIR-V (dmsv.py)
             elif s.startswith('[RED] '): say(s)
-        nsp.run([PY, DM / 'android/tools/shader_vk.py', pkg, tmp, '--jobs', str(self.o.jobs), '--dotnet', self.tools['dotnet'], '--xlate', xlate, '--capture', cap, '--report', report],
+        depth_args = ['--depth-remap'] if self.o.vulkan_depth_remap else []
+        nsp.run([PY, DM / 'android/tools/shader_vk.py', pkg, tmp, '--jobs', str(self.o.jobs), '--dotnet', self.tools['dotnet'], '--xlate', xlate, '--capture', cap, '--report', report] + depth_args,
                 self.logs / 'android_shaders.log', env=self.env, on_line=line)
         import shader_products
         try:
@@ -963,6 +965,8 @@ class Port:
             font_env, font_files = font_env + [f'DM_SHARED_FONT={datapack.files_folder(self.package)}/standard.ttf'], {**font_files, 'standard.ttf': self.o.shared_font}
         dst = self.o.out / f'{app_stem(self.g, self.app_name)}-data'
         env = self.fps_env + font_env + (['DM_VK_MT_REPLAY=1'] if self.o.mt_replay else []) + ([f'DM_VK_DRIVER={driver_lib_name(self.o.vulkan_driver)}'] if self.o.vulkan_driver else [])
+        if self.dmsv and self.o.vulkan_depth_remap:
+            env.append('DM_VK_SHADER_DEPTH_REMAP=1')
         files = {**self.fps_files, **font_files}
         # The starter pipeline list (gfx_vk_exec.c prewarm_start): a vk_pipelines.bin recorded in play, kept in the game's profile as vk_pipelines.seed.bin. On the
         # device its entries the player's own list lacks are added to it, so a new install (or an emptied list) prewarms the effects earlier play met
