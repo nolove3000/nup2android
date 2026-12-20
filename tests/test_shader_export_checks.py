@@ -40,6 +40,30 @@ def module(stage):
     return struct.pack(f'<{len(w)}I', *w)
 
 
+class IntegerInputs(unittest.TestCase):
+    def test_integer_use_through_a_function_local(self):
+        source = TOOLS / 'shader_vk.py'
+        fn = next(n for n in ast.parse(source.read_text()).body if isinstance(n, ast.FunctionDef) and n.name == 'int_inputs')
+        env = dict(struct=struct, collections=collections, OP_DECORATE=71, OP_VARIABLE=59)
+        exec(compile(ast.Module(body=[fn], type_ignores=[]), str(source), 'exec'), env)
+
+        def shader(extra):
+            ops = [(17, 1), (17, 65), (71, 10, 30, 6), (21, 2, 32, 1),
+                   (59, 3, 10, 1), (54, 1, 20, 0, 4), (248, 21),
+                   (59, 5, 65, 7), (61, 1, 30, 10), (62, 65, 30),
+                   *extra, (61, 1, 31, 65), (83, 1, 32, 31), (124, 2, 33, 32),
+                   (253,), (56,)]
+            words = [0x07230203, 0x10300, 0, 90, 0]
+            for op, *args in ops: words.extend([(len(args) + 1) << 16 | op, *args])
+            return struct.pack(f'<{len(words)}I', *words)
+
+        int_inputs = env['int_inputs']
+        self.assertEqual(int_inputs(shader([])), {'6': 'sint'})
+        self.assertEqual(int_inputs(shader([(62, 65, 30)])), {})  # a second store
+        self.assertEqual(int_inputs(shader([(83, 5, 60, 65)])), {})  # an aliased pointer
+        self.assertEqual(int_inputs(shader([(129, 1, 60, 30, 30)])), {})  # a float use
+
+
 class ExportChecks(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix='nx2a_export_check_'); self.addCleanup(self.tmp.cleanup)

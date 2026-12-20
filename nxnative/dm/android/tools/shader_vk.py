@@ -505,26 +505,57 @@ def int_inputs(spv):
     into a float input (undefined in Vulkan) before the bit casts: Dark Souls Remastered's scene vertex shaders read their RGBA16I attribute (loc 5) only through bit casts.
     Declared an integer (signed when a cast is to a signed type), the pipeline takes the integer format of the same layout (gfx_vk_exec.c vertex_format)"""
     w = struct.unpack(f'<{len(spv) // 4}I', spv); i = 5; loc, inputs, chain, loads, uses, other = {}, set(), {}, {}, collections.defaultdict(int), set()
-    ins, signed, sint = [], {}, set()
+    ins, body, signed, sint, locals_ = [], [], {}, set(), set()
+    in_function = False
     while i < len(w):
         n = w[i] >> 16; op = w[i] & 0xffff
         if n == 0: break
-        ins.append((op, w[i + 1:i + n])); i += n
+        inst = (op, w[i + 1:i + n]); ins.append(inst); i += n
+        if op == 54: in_function = True    # OpFunction
+        if in_function: body.append(inst)
+        if op == 56: in_function = False   # OpFunctionEnd
     for op, a in ins:
         if op == OP_DECORATE and len(a) > 2 and a[1] == 30: loc[a[0]] = a[2]   # Location
         elif op == OP_VARIABLE and a[2] == 1: inputs.add(a[1])                 # Input storage class
+        elif op == OP_VARIABLE and len(a) == 3 and a[2] == 7: locals_.add(a[1])  # Function, without an initializer
         elif op == 21: signed[a[0]] = bool(a[2])                               # OpTypeInt width signedness
         elif op == 23 and a[1] in signed: signed[a[0]] = signed[a[1]]          # OpTypeVector of an int
-    for op, a in ins:
+    for op, a in body:
         if op == 65 and a[2] in inputs: chain[a[1]] = a[2]                     # OpAccessChain into an input
-    for op, a in ins:
+    for op, a in body:
         if op == 61 and (a[2] in inputs or a[2] in chain): loads[a[1]] = a[2] if a[2] in inputs else chain[a[2]]   # OpLoad
-    for op, a in ins:
-        if op in (5, 6, 61, 65, 71, 72): continue   # names, decorations, the loads and chains themselves
+
+    # The translator can spill an input component into a uniquely assigned function local before using it as an index.
+    # Follow that copy only when the pointer never escapes and no other store can change the value.
+    stores, local_reads, unsafe = {}, collections.defaultdict(list), set()
+    for op, a in body:
+        if op == 61:   # OpLoad
+            if a[2] in locals_: local_reads[a[2]].append(a[1])
+        elif op == 62:   # OpStore
+            if a[0] in stores or a[1] in locals_: unsafe.update(x for x in a[:2] if x in locals_)
+            if a[0] in locals_: stores[a[0]] = a[1]
+        elif op == OP_VARIABLE:
+            unsafe.update(locals_.intersection(a[3:]))   # a local used as another variable's initializer
+        elif op not in (5, 6, 71, 72):
+            unsafe.update(locals_.intersection(a))
+    copies = collections.defaultdict(list)
+    for dest, value in stores.items():
+        if dest not in unsafe: copies[value].extend(local_reads[dest])
+    for op, a in body:
+        if op == 83: copies[a[2]].append(a[1])   # OpCopyObject traverses SSA copies of the value
+    pending = list(loads)
+    for value in pending:
+        for copied in copies.get(value, ()):
+            if copied not in loads:
+                loads[copied] = loads[value]
+                pending.append(copied)
+    for op, a in body:
+        if op in (61, 65, 83): continue   # loads, access chains and SSA copies
+        if op == 62 and a[0] in stores and a[0] not in unsafe: continue   # uses were followed through the local
         ops = a[2:] if op == 124 else a   # OpBitcast: result type, result, operand
         for x in ops:
             if x not in loads: continue
-            if op == 124:
+            if op == 124 and a[0] in signed:
                 uses[loads[x]] += 1
                 if signed.get(a[0]): sint.add(loads[x])   # cast to a signed type: declared int, so a SINT format's fetch matches the input's numeric type
             else: other.add(loads[x])
