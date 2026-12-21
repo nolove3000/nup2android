@@ -1,4 +1,5 @@
 #version 450
+precision mediump float;
 // Snapdragon Game Super Resolution 1 (SGSR1, RGBA mode) as the signed-square upscaler's filter (DM_VK_UPSCALER_FILTER=sgsr), adapted to a compute shader: same bindings and
 // push constants as upscale_square.comp. The filter runs on the sqrt-encoded input (a perceptual domain, as SGSR expects), then the signed square decodes to linear.
 // Changes from Qualcomm's shader: compute instead of fragment; no clamp to [0, 1] on the result (the input is floating point, possibly above 1), only at 0.
@@ -20,35 +21,39 @@ layout(local_size_x = 16, local_size_y = 8) in;
 layout(set = 0, binding = 0) uniform sampler2D src;
 layout(set = 0, binding = 1, rgba16f) writeonly uniform image2D dst;
 layout(push_constant) uniform PC { uint w, h; } pc;
-const float EdgeThreshold = 8.0 / 255.0;
-const float EdgeSharpness = 2.0;
-float fastLanczos2(float x) { float wA = x - 4.0; float wB = x * wA - wA; wA *= wA; return wB * wA; }
-vec2 weightY(float dx, float dy, float c, float std) { float x = (dx * dx + dy * dy) * 0.55 + clamp(abs(c) * std, 0.0, 1.0); float w = fastLanczos2(x); return vec2(w, w * c); }
+const mediump float EdgeThreshold = 8.0 / 255.0;
+const mediump float EdgeSharpness = 2.0;
+mediump float fastLanczos2(mediump float x) { mediump float wA = x - 4.0; mediump float wB = x * wA - wA; wA *= wA; return wB * wA; }
+mediump vec2 weightY(mediump float dx, mediump float dy, mediump float c, mediump float std) {
+    mediump float x = (dx * dx + dy * dy) * 0.55 + clamp(abs(c) * std, 0.0, 1.0);
+    mediump float w = fastLanczos2(x);
+    return vec2(w, w * c);
+}
 void main() {
     uvec2 p = gl_GlobalInvocationID.xy;
     if (p.x >= pc.w || p.y >= pc.h) return;
-    vec2 uv = (vec2(p) + vec2(0.5)) / vec2(pc.w, pc.h);
-    vec2 isz = vec2(textureSize(src, 0)), texel = 1.0 / isz;
-    vec4 color = vec4(textureLod(src, uv, 0.0).rgb, 0.0);
-    vec2 imgCoord = uv * isz + vec2(-0.5, 0.5);
-    vec2 imgCoordPixel = floor(imgCoord);
-    vec2 coord = imgCoordPixel * texel;
-    vec2 pl = imgCoord - imgCoordPixel;
-    vec4 left = textureGather(src, coord, 1);
-    float edgeVote = abs(left.z - left.y) + abs(color.y - left.y) + abs(color.y - left.z);
+    highp vec2 uv = (vec2(p) + vec2(0.5)) / vec2(pc.w, pc.h);
+    highp vec2 isz = vec2(textureSize(src, 0)), texel = 1.0 / isz;
+    mediump vec4 color = vec4(textureLod(src, uv, 0.0).rgb, 0.0);
+    highp vec2 imgCoord = uv * isz + vec2(-0.5, 0.5);
+    highp vec2 imgCoordPixel = floor(imgCoord);
+    highp vec2 coord = imgCoordPixel * texel;
+    mediump vec2 pl = imgCoord - imgCoordPixel;
+    mediump vec4 left = textureGather(src, coord, 1);
+    mediump float edgeVote = abs(left.z - left.y) + abs(color.y - left.y) + abs(color.y - left.z);
     if (edgeVote > EdgeThreshold) {
         coord.x += texel.x;
-        vec4 right = textureGather(src, coord + vec2(texel.x, 0.0), 1);
-        vec4 upDown;
+        mediump vec4 right = textureGather(src, coord + vec2(texel.x, 0.0), 1);
+        mediump vec4 upDown;
         upDown.xy = textureGather(src, coord + vec2(0.0, -texel.y), 1).wz;
         upDown.zw = textureGather(src, coord + vec2(0.0, texel.y), 1).yx;
-        float mean = (left.y + left.z + right.x + right.w) * 0.25;
+        mediump float mean = (left.y + left.z + right.x + right.w) * 0.25;
         left -= vec4(mean); right -= vec4(mean); upDown -= vec4(mean);
         color.w = color.y - mean;
-        float sum = abs(left.x) + abs(left.y) + abs(left.z) + abs(left.w) + abs(right.x) + abs(right.y) + abs(right.z) + abs(right.w)
-                  + abs(upDown.x) + abs(upDown.y) + abs(upDown.z) + abs(upDown.w);
-        float std = 2.181818 / max(sum, 1e-6);
-        vec2 aWY = weightY(pl.x, pl.y + 1.0, upDown.x, std);
+        mediump float sum = abs(left.x) + abs(left.y) + abs(left.z) + abs(left.w) + abs(right.x) + abs(right.y) + abs(right.z) + abs(right.w)
+                          + abs(upDown.x) + abs(upDown.y) + abs(upDown.z) + abs(upDown.w);
+        mediump float std = 2.181818 / max(sum, 1e-4);
+        mediump vec2 aWY = weightY(pl.x, pl.y + 1.0, upDown.x, std);
         aWY += weightY(pl.x - 1.0, pl.y + 1.0, upDown.y, std);
         aWY += weightY(pl.x - 1.0, pl.y - 2.0, upDown.z, std);
         aWY += weightY(pl.x, pl.y - 2.0, upDown.w, std);
@@ -60,13 +65,13 @@ void main() {
         aWY += weightY(pl.x - 2.0, pl.y - 1.0, right.y, std);
         aWY += weightY(pl.x - 2.0, pl.y, right.z, std);
         aWY += weightY(pl.x - 1.0, pl.y, right.w, std);
-        float finalY = aWY.y / aWY.x;
-        float maxY = max(max(left.y, left.z), max(right.x, right.w));
-        float minY = min(min(left.y, left.z), min(right.x, right.w));
+        mediump float finalY = aWY.y / aWY.x;
+        mediump float maxY = max(max(left.y, left.z), max(right.x, right.w));
+        mediump float minY = min(min(left.y, left.z), min(right.x, right.w));
         finalY = clamp(EdgeSharpness * finalY, minY, maxY);
-        float deltaY = clamp(finalY - color.w, -23.0 / 255.0, 23.0 / 255.0);
+        mediump float deltaY = clamp(finalY - color.w, -23.0 / 255.0, 23.0 / 255.0);
         color.rgb = max(color.rgb + vec3(deltaY), vec3(0.0));
     }
-    vec3 e = color.rgb;
+    mediump vec3 e = color.rgb;
     imageStore(dst, ivec2(p), vec4(e * abs(e), 1.0));
 }

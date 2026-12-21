@@ -848,6 +848,42 @@ void vk_init(void) {
     if (mem_diag_on()) VKLOG("[memdiag] enabled storage-image features: extended-formats %s, read-without-format %s, write-without-format %s",
         en.shaderStorageImageExtendedFormats ? "yes" : "no", en.shaderStorageImageReadWithoutFormat ? "yes" : "no", en.shaderStorageImageWriteWithoutFormat ? "yes" : "no");
     slots_init();
+    if (V.has_svm && vkGetBufferDeviceAddress) {
+        void svc_guest_range(uint8_t **base, size_t *size);
+        uint8_t *gb = NULL; size_t gz = 0; svc_guest_range(&gb, &gz);
+        uint64_t pg = (uint64_t)getpagesize(); if (pg < 4096) pg = 4096;
+        uint64_t want = (gb && (uintptr_t)gb > 0x100000ULL) ? (((uint64_t)(uintptr_t)gb - 0x10000ULL) & ~(pg - 1)) : 0;
+#ifndef MAP_FIXED_NOREPLACE
+#define MAP_FIXED_NOREPLACE 0x100000
+#endif
+        if (want) {
+            void *rsv = mmap((void *)(uintptr_t)want, (size_t)pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+            if (rsv == (void *)(uintptr_t)want) {
+                VkBufferOpaqueCaptureAddressCreateInfo bc = {VK_STRUCTURE_TYPE_BUFFER_OPAQUE_CAPTURE_ADDRESS_CREATE_INFO, NULL, want};
+                VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, &bc, VK_BUFFER_CREATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT, pg, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, VK_SHARING_MODE_EXCLUSIVE};
+                VkBuffer zb = VK_NULL_HANDLE;
+                if (!vkCreateBuffer(V.dev, &bi, NULL, &zb)) {
+                    VkMemoryOpaqueCaptureAddressAllocateInfo ca = {VK_STRUCTURE_TYPE_MEMORY_OPAQUE_CAPTURE_ADDRESS_ALLOCATE_INFO, NULL, want};
+                    VkMemoryAllocateFlagsInfo fl = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, &ca, VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT | VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT, 0};
+                    uint32_t ti = vk_mem_type(~0u, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, 0);
+                    VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &fl, pg, ti};
+                    VkDeviceMemory zm = VK_NULL_HANDLE;
+                    if (!vkAllocateMemory(V.dev, &ai, NULL, &zm)) {
+                        void *zm_map = NULL;
+                        if (!vkMapMemory(V.dev, zm, 0, VK_WHOLE_SIZE, 0, &zm_map) && zm_map) memset(zm_map, 0, (size_t)pg);
+                        if (!vkBindBufferMemory(V.dev, zb, zm, 0)) {
+                            VkBufferDeviceAddressInfo bda = {VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, NULL, zb};
+                            uint64_t ga = vkGetBufferDeviceAddress(V.dev, &bda);
+                            if (ga == want) {
+                                V.svm_zero_buf = zb; V.svm_zero_mem = zm; V.svm_zero_gpu = ga;
+                                VKLOG("SVM branchless zero page pinned at %#llx (%llu B)", (unsigned long long)ga, (unsigned long long)pg);
+                            } else { vkDestroyBuffer(V.dev, zb, NULL); vkFreeMemory(V.dev, zm, NULL); }
+                        } else { vkDestroyBuffer(V.dev, zb, NULL); vkFreeMemory(V.dev, zm, NULL); }
+                    } else { vkDestroyBuffer(V.dev, zb, NULL); munmap(rsv, (size_t)pg); }
+                } else { munmap(rsv, (size_t)pg); }
+            }
+        }
+    }
     completion_start();
     { void crash_handlers_check(const char *when); crash_handlers_check("after the Vulkan device was made"); }   // (again at present 600, gfx_vk_present.c: the shader compiler loads with the first pipelines)
 }

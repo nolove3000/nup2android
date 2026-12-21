@@ -68,6 +68,7 @@ typedef struct {
     uint32_t tu_dyn_slot;   // nx2android's Turnip: bytes of dynamic descriptors each set owns at a fixed place (tu_x_dyn_slots), 0 elsewhere; with it dynamic uniform buffers are right under independent sets
     void (*tu_fwmesh)(VkCommandBuffer, const void *);   // nx2android's Turnip: tu_x_fwmesh_draw (gfx_vk_exec.c fwmesh_draw), NULL elsewhere
     int has_svm;   // DM_VK_POOL_SVM=1 on Turnip: memory pools at the game's own GPU addresses (gfx_vk_core.c pool_svm)
+    VkBuffer svm_zero_buf; VkDeviceMemory svm_zero_mem; uint64_t svm_zero_gpu;   // deterministic read-only zero page for branchless SVM LDG helpers (spv_gmcache_z)
     int has_hostptr;   // DM_VK_POOL_HOSTPTR=1 on Turnip: memory pools are the game's own pages imported (VK_EXT_external_memory_host; gfx_vk_core.c pool_hostptr)
     int turnip;   // the driver is Mesa's Turnip: the work-arounds for Qualcomm's driver are off by default (gfx_vk_exec.c: LRZ touches, fragment-depth variants, self-MRT scratch, the per-pass bind cache reset)
     int has_pstats;   // DM_VK_PIPE_STATS=1: VK_KHR_pipeline_executable_properties on, compute pipelines' compiler statistics logged (gfx_vk_core.c acct_cpipe)

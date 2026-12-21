@@ -623,7 +623,12 @@ static size_t spv_fit_gmcache(const uint32_t *code, size_t nw, uint64_t key, uin
     if (V.has_svm) { void svc_guest_range(uint8_t **base, size_t *size); uint8_t *b; size_t z; svc_guest_range(&b, &z); idr[0] = (uint64_t)(uintptr_t)b; idr[1] = idr[0] + z; ident = idr;
         { const char *e = getenv("DM_VK_GMIDENT_ALL"); idr[2] = !(e && *e == '0'); }   // no search compiled: an address outside the block reads 0 (the not-found path); 0: the search kept for misses
         static int said; if (!said++) VKLOG("raw global memory: addresses in the game's block %#llx..%#llx are GPU addresses as they are (memory pools at their own addresses): no table lookups", (unsigned long long)idr[0], (unsigned long long)idr[1]); }
-    size_t k = s && o ? spv_gmcache_x(code, nw, s, o, cap, &why, ident) : 0; free(s);
+    uint64_t zero_gpu = 0;
+    if (ident && idr[2] && V.svm_zero_gpu) {
+        const char *be = getenv("DM_VK_GMIDENT_BRANCHLESS");
+        if (!(be && *be == '0')) zero_gpu = V.svm_zero_gpu;
+    }
+    size_t k = s && o ? spv_gmcache_z(code, nw, s, o, cap, &why, ident, zero_gpu) : 0; free(s);
     static _Atomic int told, logged, count;
     if (!k) { free(o);
         if (why && !atomic_exchange(&told, 1)) VKLOG("shader %016llx: raw global memory helpers not in the translator's form (%d), made as translated (said once)", (unsigned long long)key, why);

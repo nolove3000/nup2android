@@ -9,18 +9,23 @@
 #include "upscale_square_vert.spv.h"
 #include "upscale_square_frag.spv.h" 
 #include "upscale_square_exact_frag.spv.h"   // DM_VK_UPSCALER_EXACT: the direct pass with the compute + blit path's roundings
+#include "upscale_sgsr_frag.spv.h"          // direct-to-color-attachment FP16 SGSR 1 fragment pass (modes 0/1/2)
 #include <stdatomic.h>
 #include <string.h>
 #include <stdlib.h>
 
 typedef struct { uint32_t w, h; } square_pc;
-typedef struct { uint32_t w, h, mode, pad; float u0, v0, uw, vh; } sgsr_lin_pc;
+typedef struct { uint32_t w, h, ox, oy; float u0, v0, uw, vh; } sgsr_lin_pc;
+typedef struct { float u0, v0, uw, vh; } sgsr_gfx_pc;
 typedef struct { VkImage img; VkDeviceMemory mem; VkImageView view; uint32_t w, h; } square_image;
+typedef struct { VkFormat fmt; uint8_t mode; VkPipeline pipe; int failed; } sgsr_gfx_entry;
 static struct {
     VkShaderModule mod[2]; VkSampler sampler; VkDescriptorSetLayout dsl; VkPipelineLayout pl; VkPipeline pipe[2]; int failed[2]; int cs_layout_ok;
-    VkShaderModule lin_mod; VkPipelineLayout lin_pl; VkPipeline lin_pipe; int lin_failed;
-    VkShaderModule vs, fs; VkDescriptorSetLayout gfx_dsl; VkPipelineLayout gfx_pl; VkPipeline gfx_pipe; int gfx_failed;
+    VkShaderModule lin_mod; VkPipelineLayout lin_pl; VkPipeline lin_pipe[2]; int lin_failed[2];
+    VkShaderModule vs, fs; VkDescriptorSetLayout gfx_dsl; VkPipelineLayout gfx_pl; VkPipeline gfx_pipe; int gfx_failed; int gfx_base_ok;
     VkShaderModule xfs; VkPipelineLayout xpl; VkPipeline xpipe; int x_failed;   // the exact fragment pass (upscale_square_exact.frag)
+    VkShaderModule sgsr_fs; VkPipelineLayout sgsr_gfx_pl; int sgsr_gfx_init_failed;
+    sgsr_gfx_entry sgsr_gfx[12]; int sgsr_gfx_n;
     square_image image;
 } g_square;
 static _Atomic int g_upscaler_mode = -1;       // -1 unset (follows env), 0 bilinear, 1 cubic, 2 SGSR 1
@@ -70,27 +75,41 @@ int dm_vk_upscaler_available(void) {
     return cs && *cs ? 1 : 0;
 }
 
-static VkResult square_gfx_make(VkShaderModule fs, VkPipelineLayout layout, VkPipeline *out);
-static int square_gfx_pipeline(void) {
-    if (g_square.gfx_pipe) return 1;
-    if (g_square.gfx_failed) return 0;
-    g_square.gfx_failed = 1;
+static VkResult square_gfx_make_ex(VkShaderModule fs, VkPipelineLayout layout, VkFormat cfmt, const VkSpecializationInfo *sp, VkPipeline *out);
+static VkResult square_gfx_make(VkShaderModule fs, VkPipelineLayout layout, VkPipeline *out) {
+    return square_gfx_make_ex(fs, layout, VK_FORMAT_B10G11R11_UFLOAT_PACK32, NULL, out);
+}
+static int ensure_gfx_base(void) {
+    if (g_square.gfx_base_ok) return 1;
     VkResult r;
-    VkShaderModuleCreateInfo vmi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, sizeof upscale_square_vert_spv, upscale_square_vert_spv};
-    VkShaderModuleCreateInfo fmi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, sizeof upscale_square_frag_spv, upscale_square_frag_spv};
-    if ((r = vkCreateShaderModule(V.dev, &vmi, NULL, &g_square.vs))) goto fail;
-    if ((r = vkCreateShaderModule(V.dev, &fmi, NULL, &g_square.fs))) goto fail;
+    if (!g_square.vs) {
+        VkShaderModuleCreateInfo vmi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, sizeof upscale_square_vert_spv, upscale_square_vert_spv};
+        if ((r = vkCreateShaderModule(V.dev, &vmi, NULL, &g_square.vs))) return 0;
+    }
     if (!g_square.sampler) {
         VkSamplerCreateInfo si = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .magFilter = VK_FILTER_LINEAR, .minFilter = VK_FILTER_LINEAR,
             .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST, .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
             .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .maxLod = 0.0f};
-        if ((r = vkCreateSampler(V.dev, &si, NULL, &g_square.sampler))) goto fail;
+        if ((r = vkCreateSampler(V.dev, &si, NULL, &g_square.sampler))) return 0;
     }
-    VkDescriptorSetLayoutBinding b = {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL};
-    VkDescriptorSetLayoutCreateInfo li = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, NULL, 0, 1, &b};
-    if ((r = vkCreateDescriptorSetLayout(V.dev, &li, NULL, &g_square.gfx_dsl))) goto fail;
-    void vk_dsl_register(VkDescriptorSetLayout l, const VkDescriptorSetLayoutBinding *bindings, uint32_t n);
-    vk_dsl_register(g_square.gfx_dsl, &b, 1);
+    if (!g_square.gfx_dsl) {
+        VkDescriptorSetLayoutBinding b = {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL};
+        VkDescriptorSetLayoutCreateInfo li = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, NULL, 0, 1, &b};
+        if ((r = vkCreateDescriptorSetLayout(V.dev, &li, NULL, &g_square.gfx_dsl))) return 0;
+        void vk_dsl_register(VkDescriptorSetLayout l, const VkDescriptorSetLayoutBinding *bindings, uint32_t n);
+        vk_dsl_register(g_square.gfx_dsl, &b, 1);
+    }
+    g_square.gfx_base_ok = 1;
+    return 1;
+}
+static int square_gfx_pipeline(void) {
+    if (g_square.gfx_pipe) return 1;
+    if (g_square.gfx_failed) return 0;
+    g_square.gfx_failed = 1;
+    VkResult r = VK_ERROR_INITIALIZATION_FAILED;
+    if (!ensure_gfx_base()) goto fail;
+    VkShaderModuleCreateInfo fmi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, sizeof upscale_square_frag_spv, upscale_square_frag_spv};
+    if ((r = vkCreateShaderModule(V.dev, &fmi, NULL, &g_square.fs))) goto fail;
     VkPipelineLayoutCreateInfo pl = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, NULL, 0, 1, &g_square.gfx_dsl, 0, NULL};
     if ((r = vkCreatePipelineLayout(V.dev, &pl, NULL, &g_square.gfx_pl))) goto fail;
     if ((r = square_gfx_make(g_square.fs, g_square.gfx_pl, &g_square.gfx_pipe))) { g_square.gfx_pipe = VK_NULL_HANDLE; goto fail; }
@@ -100,12 +119,69 @@ fail:
     VKLOG("signed-square upscaler direct fragment pass unavailable (%d); falling back to compute+blit", r);
     return 0;
 }
-static VkResult square_gfx_make(VkShaderModule fs, VkPipelineLayout layout, VkPipeline *out) {
-    VkFormat cfmt = VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+static VkPipeline sgsr_gfx_pipeline(VkFormat fmt, int mode) {
+    uint8_t m = (uint8_t)(mode < 0 ? 0 : (mode > 2 ? 2 : mode));
+    for (int i = 0; i < g_square.sgsr_gfx_n; i++) {
+        if (g_square.sgsr_gfx[i].fmt == fmt && g_square.sgsr_gfx[i].mode == m)
+            return g_square.sgsr_gfx[i].failed ? VK_NULL_HANDLE : g_square.sgsr_gfx[i].pipe;
+    }
+    if (g_square.sgsr_gfx_init_failed || g_square.sgsr_gfx_n >= 12) return VK_NULL_HANDLE;
+    VkResult r = VK_ERROR_INITIALIZATION_FAILED;
+    if (!ensure_gfx_base()) { g_square.sgsr_gfx_init_failed = 1; return VK_NULL_HANDLE; }
+    if (!g_square.sgsr_fs) {
+        VkShaderModuleCreateInfo fmi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, sizeof upscale_sgsr_frag_spv, upscale_sgsr_frag_spv};
+        if ((r = vkCreateShaderModule(V.dev, &fmi, NULL, &g_square.sgsr_fs))) { g_square.sgsr_gfx_init_failed = 1; return VK_NULL_HANDLE; }
+    }
+    if (!g_square.sgsr_gfx_pl) {
+        VkPushConstantRange pr = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(sgsr_gfx_pc)};
+        VkPipelineLayoutCreateInfo pl = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, NULL, 0, 1, &g_square.gfx_dsl, 1, &pr};
+        if ((r = vkCreatePipelineLayout(V.dev, &pl, NULL, &g_square.sgsr_gfx_pl))) { g_square.sgsr_gfx_init_failed = 1; return VK_NULL_HANDLE; }
+    }
+    sgsr_gfx_entry *e = &g_square.sgsr_gfx[g_square.sgsr_gfx_n++];
+    e->fmt = fmt; e->mode = m; e->pipe = VK_NULL_HANDLE; e->failed = 1;
+    uint32_t mode_val = (uint32_t)m;
+    VkSpecializationMapEntry me = {0, 0, sizeof mode_val};
+    VkSpecializationInfo sp = {1, &me, sizeof mode_val, &mode_val};
+    if ((r = square_gfx_make_ex(g_square.sgsr_fs, g_square.sgsr_gfx_pl, fmt, &sp, &e->pipe))) {
+        e->pipe = VK_NULL_HANDLE;
+        VKLOG("SGSR 1 direct fragment pass unavailable for fmt=%d mode=%u (%d); falling back to compute", (int)fmt, (unsigned)m, (int)r);
+        return VK_NULL_HANDLE;
+    }
+    e->failed = 0;
+    VKLOG("SGSR 1 direct-to-attachment FP16 fragment pass ready (fmt=%d mode=%u)", (int)fmt, (unsigned)m);
+    return e->pipe;
+}
+static int sgsr_gfx_draw(vkimg_t *src, VkImageView source_view, vkimg_t *dst, VkImageView dst_view,
+                         int32_t dx0, int32_t dy0, uint32_t ow, uint32_t oh, uint32_t dw, uint32_t dh,
+                         float u0, float v0, float uw, float vh, VkPipeline pipe) {
+    vk_end_pass_land(); VkCommandBuffer cb = vk_cmd();
+    vk_tex_prepare(cb, src); vk_tex_prepare(cb, dst); vk_img_barrier_all(cb);
+    VkDescriptorSet set = vk_alloc_set(g_square.gfx_dsl); if (!set) return 0;
+    VkDescriptorImageInfo img = {g_square.sampler, source_view, VK_IMAGE_LAYOUT_GENERAL};
+    VkWriteDescriptorSet w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &img, NULL, NULL};
+    vkUpdateDescriptorSets(V.dev, 1, &w, 0, NULL);
+    VkAttachmentLoadOp load_op = (dx0 == 0 && dy0 == 0 && ow == dw && oh == dh) ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_LOAD;
+    VkRenderingAttachmentInfo ca = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, NULL, dst_view, VK_IMAGE_LAYOUT_GENERAL, 0, VK_NULL_HANDLE, 0, load_op, VK_ATTACHMENT_STORE_OP_STORE, {0}};
+    VkRenderingInfo ri = {VK_STRUCTURE_TYPE_RENDERING_INFO, NULL, 0, {{dx0, dy0}, {ow, oh}}, 1, 0, 1, &ca, NULL, NULL};
+    VkViewport vp = {(float)dx0, (float)dy0, (float)ow, (float)oh, 0.0f, 1.0f};
+    VkRect2D sc = {{dx0, dy0}, {ow, oh}};
+    sgsr_gfx_pc pc = {u0, v0, uw, vh};
+    vkCmdBeginRendering(cb, &ri);
+    vkCmdSetViewport(cb, 0, 1, &vp);
+    vkCmdSetScissor(cb, 0, 1, &sc);
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_square.sgsr_gfx_pl, 0, 1, &set, 0, NULL);
+    vkCmdPushConstants(cb, g_square.sgsr_gfx_pl, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
+    vkCmdDraw(cb, 3, 1, 0, 0);
+    vkCmdEndRendering(cb);
+    dst->gpu_w = 1; vk_img_barrier_all(cb);
+    return 1;
+}
+static VkResult square_gfx_make_ex(VkShaderModule fs, VkPipelineLayout layout, VkFormat cfmt, const VkSpecializationInfo *sp, VkPipeline *out) {
     VkPipelineRenderingCreateInfo rci = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, NULL, 0, 1, &cfmt, VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED};
     VkPipelineShaderStageCreateInfo st[2] = {
         {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_VERTEX_BIT, g_square.vs, "main", NULL},
-        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_FRAGMENT_BIT, fs, "main", NULL}};
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_FRAGMENT_BIT, fs, "main", sp}};
     VkPipelineVertexInputStateCreateInfo vi = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     VkPipelineInputAssemblyStateCreateInfo ia = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, NULL, 0, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_FALSE};
     VkPipelineViewportStateCreateInfo vp = {VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, NULL, 0, 1, NULL, 1, NULL};
@@ -277,6 +353,10 @@ int vk_upscale_square(vkimg_t *src, VkImageView source_view, vkimg_t *dst, VkIma
     // DM_VK_UPSCALER_EXACT=<mode 1-16, 32 = mode 0> (start-up): the direct pass with the compute + blit path's roundings done in the shader (upscale_square_exact.frag; mode
     // bits: half rounding toward zero, 11/10-bit rounding toward zero, half denormals flushed, 11/10-bit denormals flushed; 16: half rounding by packHalf2x16 only). 0 (default): the plain direct pass
     static int xmode = -1; if (xmode < 0) { const char *e = getenv("DM_VK_UPSCALER_EXACT"); xmode = e ? atoi(e) & 63 : 0; if (xmode) VKLOG("signed-square upscaler: exact direct pass, mode %d (DM_VK_UPSCALER_EXACT)", xmode); }
+    if (sgsr && gfx_on && gfx_ok && dst_view && (dst->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) {
+        VkPipeline spipe = sgsr_gfx_pipeline(dst->fmt, 2);
+        if (spipe && sgsr_gfx_draw(src, source_view, dst, dst_view, 0, 0, ow, oh, ow, oh, 0.0f, 0.0f, 1.0f, 1.0f, spipe)) return 1;
+    }
     if (!sgsr && gfx_on && gfx_ok && dst_view && (dst->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) && square_gfx_pipeline() && (!xmode || square_exact_pipeline())) {
         vk_end_pass_land(); VkCommandBuffer cb = vk_cmd();
         vk_tex_prepare(cb, src); vk_tex_prepare(cb, dst); vk_img_barrier_all(cb);
@@ -337,10 +417,11 @@ int vk_upscale_square(vkimg_t *src, VkImageView source_view, vkimg_t *dst, VkIma
 
 // Explicit shader color metadata; selecting a key in the ordinary upscaler list alone does not infer its transfer.
 static uint64_t g_square_keys[64]; static int g_square_count = -1;
-static int sgsr_linear_pipeline(void) {
-    if (g_square.lin_pipe) return 1;
-    if (g_square.lin_failed) return 0;
-    g_square.lin_failed = 1;
+static int sgsr_linear_pipeline(int mode) {
+    int m = mode ? 1 : 0;
+    if (g_square.lin_pipe[m]) return 1;
+    if (g_square.lin_failed[m]) return 0;
+    g_square.lin_failed[m] = 1;
     VkResult r;
     if (!g_square.sampler) {
         VkSamplerCreateInfo si = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .magFilter = VK_FILTER_LINEAR, .minFilter = VK_FILTER_LINEAR,
@@ -366,20 +447,25 @@ static int sgsr_linear_pipeline(void) {
         VkPipelineLayoutCreateInfo pl = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, NULL, 0, 1, &g_square.dsl, 1, &pr};
         if ((r = vkCreatePipelineLayout(V.dev, &pl, NULL, &g_square.lin_pl))) goto fail;
     }
-    VkShaderModuleCreateInfo mi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, sizeof upscale_sgsr_linear_comp_spv, upscale_sgsr_linear_comp_spv};
-    if ((r = vkCreateShaderModule(V.dev, &mi, NULL, &g_square.lin_mod))) goto fail;
+    if (!g_square.lin_mod) {
+        VkShaderModuleCreateInfo mi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, sizeof upscale_sgsr_linear_comp_spv, upscale_sgsr_linear_comp_spv};
+        if ((r = vkCreateShaderModule(V.dev, &mi, NULL, &g_square.lin_mod))) goto fail;
+    }
+    uint32_t mode_val = (uint32_t)m;
+    VkSpecializationMapEntry me = {0, 0, sizeof mode_val};
+    VkSpecializationInfo sp = {1, &me, sizeof mode_val, &mode_val};
     VkComputePipelineCreateInfo pi = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, NULL, 0,
-        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_COMPUTE_BIT, g_square.lin_mod, "main", NULL}, g_square.lin_pl, VK_NULL_HANDLE, -1};
-    if ((r = vkCreateComputePipelines(V.dev, VK_NULL_HANDLE, 1, &pi, NULL, &g_square.lin_pipe))) goto fail;
-    g_square.lin_failed = 0;
-    VKLOG("general NDSR upscaler filter: Snapdragon GSR 1 pipeline ready");
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_COMPUTE_BIT, g_square.lin_mod, "main", &sp}, g_square.lin_pl, VK_NULL_HANDLE, -1};
+    if ((r = vkCreateComputePipelines(V.dev, VK_NULL_HANDLE, 1, &pi, NULL, &g_square.lin_pipe[m]))) goto fail;
+    g_square.lin_failed[m] = 0;
+    VKLOG("general NDSR upscaler filter: Snapdragon GSR 1 FP16 pipeline ready (mode=%d)", m);
     return 1;
 fail:
     VKLOG("general NDSR SGSR 1 upscaler: pipeline setup failed (VkResult %d); falling back to blit", (int)r);
     return 0;
 }
 
-int vk_upscale_sgsr(vkimg_t *src, VkImageView source_view, vkimg_t *dst, const VkImageBlit *region, int is_linear) {
+int vk_upscale_sgsr(vkimg_t *src, VkImageView source_view, vkimg_t *dst, VkImageView dst_view, const VkImageBlit *region, int is_linear) {
     if (!src || !dst || !region || !source_view || src == dst) return 0;
     if (src->samples != 1 || dst->samples != 1) return 0;
     if (!(src->usage & VK_IMAGE_USAGE_SAMPLED_BIT) || !(dst->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) return 0;
@@ -394,7 +480,7 @@ int vk_upscale_sgsr(vkimg_t *src, VkImageView source_view, vkimg_t *dst, const V
     if ((uint32_t)sx1 > iw || (uint32_t)sy1 > ih) return 0;
     uint32_t ow = (uint32_t)(dx1 - dx0), oh = (uint32_t)(dy1 - dy0);
     if ((ow + 15u) / 16u > V.props.limits.maxComputeWorkGroupCount[0] || (oh + 7u) / 8u > V.props.limits.maxComputeWorkGroupCount[1]) return 0;
-    static VkFormat last_in, last_out; static int formats_ok;
+    static VkFormat last_in, last_out; static int formats_ok, gfx_ok;
     if (last_in != src->fmt || last_out != dst->fmt) {
         VkFormatProperties a, b, c;
         last_in = src->fmt; last_out = dst->fmt;
@@ -405,31 +491,48 @@ int vk_upscale_sgsr(vkimg_t *src, VkImageView source_view, vkimg_t *dst, const V
         VkFormatFeatureFlags intermediate = VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_BLIT_SRC_BIT;
         formats_ok = (a.optimalTilingFeatures & sample) == sample &&
             (b.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT) && (c.optimalTilingFeatures & intermediate) == intermediate;
+        gfx_ok = (a.optimalTilingFeatures & sample) == sample &&
+            (b.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) != 0;
     }
-    if (!formats_ok || !sgsr_linear_pipeline()) return 0;
+    int mode = is_linear ? 0 : 1;
+    static int gfx_on = -1;
+    if (gfx_on < 0) { const char *e = getenv("DM_VK_UPSCALER_GFX"); gfx_on = V.has_dynrender && !(e && *e == '0'); }
+    if (gfx_on && gfx_ok && dst_view != VK_NULL_HANDLE && (dst->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) {
+        uint32_t dw = dst->w >> region->dstSubresource.mipLevel; if (!dw) dw = 1;
+        uint32_t dh = dst->h >> region->dstSubresource.mipLevel; if (!dh) dh = 1;
+        VkPipeline spipe = sgsr_gfx_pipeline(dst->fmt, mode);
+        if (spipe && sgsr_gfx_draw(src, source_view, dst, dst_view, dx0, dy0, ow, oh, dw, dh,
+                (float)sx0 / (float)iw, (float)sy0 / (float)ih, (float)(sx1 - sx0) / (float)iw, (float)(sy1 - sy0) / (float)ih, spipe))
+            return 1;
+    }
+    if (!formats_ok || !sgsr_linear_pipeline(mode)) return 0;
+    int direct = (dst_view != VK_NULL_HANDLE && !(dst->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) &&
+                  dst->fmt == VK_FORMAT_R16G16B16A16_SFLOAT && (dst->usage & VK_IMAGE_USAGE_STORAGE_BIT));
     vk_end_pass_land(); VkCommandBuffer cb = vk_cmd();
     vk_tex_prepare(cb, src); vk_tex_prepare(cb, dst); vk_img_barrier_all(cb);
-    if (!square_image_get(cb, ow, oh)) return 0;
+    if (!direct && !square_image_get(cb, ow, oh)) return 0;
     VkDescriptorSet set = vk_alloc_set(g_square.dsl); if (!set) return 0;
     VkDescriptorImageInfo images[2] = {
         {g_square.sampler, source_view, VK_IMAGE_LAYOUT_GENERAL},
-        {VK_NULL_HANDLE, g_square.image.view, VK_IMAGE_LAYOUT_GENERAL}};
+        {VK_NULL_HANDLE, direct ? dst_view : g_square.image.view, VK_IMAGE_LAYOUT_GENERAL}};
     VkWriteDescriptorSet ws[2] = {
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &images[0], NULL, NULL},
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &images[1], NULL, NULL}};
     vkUpdateDescriptorSets(V.dev, 2, ws, 0, NULL);
-    sgsr_lin_pc pc = {ow, oh, is_linear ? 0u : 1u, 0u,
+    sgsr_lin_pc pc = {ow, oh, direct ? (uint32_t)dx0 : 0u, direct ? (uint32_t)dy0 : 0u,
         (float)sx0 / (float)iw, (float)sy0 / (float)ih, (float)(sx1 - sx0) / (float)iw, (float)(sy1 - sy0) / (float)ih};
-    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_square.lin_pipe);
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_square.lin_pipe[mode]);
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_square.lin_pl, 0, 1, &set, 0, NULL);
     vkCmdPushConstants(cb, g_square.lin_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
     vkCmdDispatch(cb, (ow + 15u) / 16u, (oh + 7u) / 8u, 1);
-    VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT};
-    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
-    VkImageBlit copy_bl = {
-        {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{0, 0, 0}, {(int32_t)ow, (int32_t)oh, 1}},
-        region->dstSubresource, {region->dstOffsets[0], region->dstOffsets[1]}};
-    vkCmdBlitImage(cb, g_square.image.img, VK_IMAGE_LAYOUT_GENERAL, dst->img, VK_IMAGE_LAYOUT_GENERAL, 1, &copy_bl, VK_FILTER_NEAREST);
+    if (!direct) {
+        VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT};
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+        VkImageBlit copy_bl = {
+            {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{0, 0, 0}, {(int32_t)ow, (int32_t)oh, 1}},
+            region->dstSubresource, {region->dstOffsets[0], region->dstOffsets[1]}};
+        vkCmdBlitImage(cb, g_square.image.img, VK_IMAGE_LAYOUT_GENERAL, dst->img, VK_IMAGE_LAYOUT_GENERAL, 1, &copy_bl, VK_FILTER_NEAREST);
+    }
     dst->gpu_w = 1; vk_img_barrier_all(cb);
     return 1;
 }

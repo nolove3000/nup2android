@@ -67,6 +67,7 @@ enum { DM_UPSCALE_BILINEAR = 0, DM_UPSCALE_CUBIC = 1, DM_UPSCALE_SGSR = 2 };
 static const uint32_t upscale_square_vert_spv[]={0x07230203};
 static const uint32_t upscale_square_frag_spv[]={0x07230203};
 static const uint32_t upscale_square_exact_frag_spv[]={0x07230203};
+static const uint32_t upscale_sgsr_frag_spv[]={0x07230203};
 static uint32_t pic_w=1920,pic_h=1080;static int fail_image;
 static int phase, fail_set; static VkImageView source_view; static unsigned next_image=1,next_set=1,sets,dispatches,blits,registered,deferred_images,deferred_views;
 static unsigned set_written[256];static VkFormat image_format[1024];static VkImageBlit last_blit;

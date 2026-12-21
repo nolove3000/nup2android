@@ -105,6 +105,13 @@ static const struct { const char *name; float gpu_scale, fb_min, ndsr_min, ndsr_
     {"Dynamic (Perf)",    0.70f, 0.000f, 1.6667f, 0.0000f},
     {"Dynamic (Quality)", 1.00f, 0.000f, 1.0000f, 0.0000f},
 };
+static uint32_t g_dk_live_rate_bits = 0u; // IEEE-754 float bits (>0: live per-frame NDSR rate read by loader.c install_dk_live_drs)
+const float *dm_dk_live_rate_ptr(void) { return (const float *)&g_dk_live_rate_bits; }
+static void dk_live_rate_sync(int mode) {
+    float r = (mode >= 1 && mode <= 7) ? DK_RES_PRESETS[mode].ndsr_min : 0.0f;
+    uint32_t bits = 0; memcpy(&bits, &r, sizeof bits);
+    __atomic_store_n(&g_dk_live_rate_bits, bits, __ATOMIC_RELEASE);
+}
 int dm_res_levels(void) { return gate_obs_present(OBS_RES_PARAM) ? DM_RES_N : 2; }
 int dm_dk_res_levels(void) { return gate_obs_present(OBS_RES_PARAM) ? DK_RES_PRESETS_N : 0; }
 void dm_res_set(int level) {
@@ -114,9 +121,10 @@ void dm_res_set(int level) {
 }
 void dm_dk_res_set(int mode) {
     if (mode < -1 || mode >= DK_RES_PRESETS_N) mode = 0;
+    dk_live_rate_sync(mode);
     if (atomic_exchange(&g_dk_res, mode) == mode) return;
     if (mode < 0) LOG("[res] DK render resolution unset (using Output mode)");
-    else LOG("[res] DK render resolution: %s (applied on next area load / DRS refresh)", DK_RES_PRESETS[mode].name);
+    else LOG("[res] DK render resolution: %s (live per-frame DRS %s)", DK_RES_PRESETS[mode].name, (mode >= 1 && mode <= 7) ? "locked" : "dynamic");
 }
 static void res_param_made(uint64_t *r, int param) {
     int which = param & 15, reg = param >> 4 & 31; if (which <= 0 || which >= DM_RES_P_N || reg > 28 || !r[reg]) return;
@@ -134,7 +142,7 @@ static void res_tick(void) {
             const char *e = getenv("DM_DK_RES");
             if (e && *e) {
                 int v = !strcmp(e, "auto") ? 0 : atoi(e);
-                if (v >= 0 && v < DK_RES_PRESETS_N) { atomic_store(&g_dk_res, v); dk = v; }
+                if (v >= 0 && v < DK_RES_PRESETS_N) { atomic_store(&g_dk_res, v); dk_live_rate_sync(v); dk = v; }
             }
         }
     }

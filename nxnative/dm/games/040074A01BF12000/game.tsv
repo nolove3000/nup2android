@@ -54,7 +54,6 @@ fps_step	steady
 
 # ---- Android shader translation (Turnip A830) ----
 android_warp_native	clustered
-android_ast_propagate	off
 android_cs_pack	1
 
 # ---- Optional zero-visual-cut runtime patches (DM_TEXT_PATCH) ----

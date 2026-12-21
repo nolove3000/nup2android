@@ -36,11 +36,12 @@ env	DM_NVN_ACQ_REPLAYED=0
 env	DM_VK_DYN_SSBO=1
 env	DM_ADPF_TARGET_FPS=90
 env	DM_ADPF_COMPLETE=0
-env	DM_VK_CB_DRAWS=512
-env	DM_VK_PASS_SPLIT=128
+env	DM_VK_CB_DRAWS=1024
+env	DM_VK_PASS_SPLIT=1024
 env	DM_VK_PASS_SPLIT_DEPTH=1
 env	DM_VK_GS_CLAIM_BUCKET=1
 env	DM_VK_UPSCALER_CUBIC=1
+env	DM_VK_UPSCALER_FILTER=sgsr
 
 # The host's adaptive frame rate (60 → 40 → 30 fps steps, perf_android.c) is off: the game paces itself by whole 60 Hz vsyncs (present interval 1, 2, 3) and steps its clock by them, so a
 # 40 fps presentation it cannot name ran it in slow motion. With it off the frames stay on screen exactly the interval the game set
@@ -68,7 +69,7 @@ env	DM_VK_PACE=0
 env	DM_VK_XREAD_PRESENT=1
 env	DM_VK_ROT_DIRECT=1
 env	DM_VK_CS_NARROW_BAR=3
-env	DM_VK_BAR_NARROW=4
+env	DM_VK_BAR_NARROW=5
 env	DM_VK_BAR_OPT=3
 env	DM_VK_PASS_BAR_DEDUP=2
 env	DM_VK_ORDER_KEEP=0x27
@@ -94,7 +95,7 @@ env	IR3_X_MATERIAL_VECTORIZE=1
 env	IR3_X_DIVLOD_DEDUP=2
 env	IR3_X_CUBEMAP_FUSE=1
 env	IR3_X_3D_LOD0=1
-env	IR3_X_UBO_ALIGN=1
+env	IR3_X_UBO_ALIGN=2
 env	IR3_X_SUBWARP_REDUCE=1
 env	IR3_X_UBO_COALESCE=1
 env	IR3_X_SUBWARP_SHFL=1

@@ -77,7 +77,7 @@ class IndirectCompute(unittest.TestCase):
         code = (ROOT / 'tests/vk_indirect_compute_harness.c').read_text(encoding='utf-8')
         code = code.replace(
             'int vk_upscale_square(vkimg_t *src, VkImageView source_view, vkimg_t *dst, const VkImageBlit *region) { abort(); }',
-            'enum { DM_UPSCALE_BILINEAR = 0, DM_UPSCALE_CUBIC = 1, DM_UPSCALE_SGSR = 2 }; int dm_vk_upscaler_mode_get(void){return 0;} int dm_vk_upscaler_mode_explicit(void){return 0;} int vk_upscale_sgsr(vkimg_t *src, VkImageView source_view, vkimg_t *dst, const VkImageBlit *region, int is_lin){(void)src;(void)source_view;(void)dst;(void)region;(void)is_lin;return 0;} int vk_upscale_square(vkimg_t *src, VkImageView source_view, vkimg_t *dst, VkImageView dst_view, const VkImageBlit *region) { (void)dst_view; abort(); }',
+            'enum { DM_UPSCALE_BILINEAR = 0, DM_UPSCALE_CUBIC = 1, DM_UPSCALE_SGSR = 2 }; int dm_vk_upscaler_mode_get(void){return 0;} int dm_vk_upscaler_mode_explicit(void){return 0;} int vk_upscale_sgsr(vkimg_t *src, VkImageView source_view, vkimg_t *dst, VkImageView dst_view, const VkImageBlit *region, int is_lin){(void)src;(void)source_view;(void)dst;(void)dst_view;(void)region;(void)is_lin;return 0;} int vk_upscale_square(vkimg_t *src, VkImageView source_view, vkimg_t *dst, VkImageView dst_view, const VkImageBlit *region) { (void)dst_view; abort(); }',
         )
         code = code.replace(
             'static vkshader_t shader = {.key=12,.dsl=(VkDescriptorSetLayout)1,.nbind=3,.b=binds,.stage=5};',

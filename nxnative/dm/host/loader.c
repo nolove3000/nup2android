@@ -607,7 +607,54 @@ static int tp_parse_row(const char **cur, text_patch_row_t *r) {
     r->new_w = (uint32_t)strtoul(f[5], NULL, 10);
     return 1;
 }
+static int dk_live_drs_supported(const module_t *m) {
+    return !strcmp(m->name, "main") && !strcmp(m->build_id, "e25c90c1c136638885659fd55bf8a03b") && m->text_end > 0x38df10ull;
+}
+static void install_dk_live_drs(module_t *m, uint8_t *cave) {
+    // DK Bananza v458752 live per-frame DRS hook (main+0x38de2c & main+0x38df08 -> cave+0x900..0x948).
+    // When host g_dk_live_rate > 0.0f (fixed presets 1..7), overrides s8 on every frame so DK applies the
+    // new NDSR render scale + LOD bias immediately without waiting for an area reload. 0.0f = transparent no-op.
+    if (!cave || !dk_live_drs_supported(m)) return;
+    uint32_t w1 = 0, w2 = 0;
+    memcpy(&w1, m->base + 0x38de2c, 4);
+    memcpy(&w2, m->base + 0x38df08, 4);
+    if (w1 != 0xf9407a69u || w2 != 0xbd400120u) return;
+    const uint64_t rate_ptr = (uint64_t)(uintptr_t)dm_dk_live_rate_ptr();
+    int64_t b1_to_cave = (int64_t)((cave + 0x900) - (m->base + 0x38de2c)) / 4;
+    int64_t b1_back    = (int64_t)((m->base + 0x38de30) - (cave + 0x914)) / 4;
+    int64_t b2_to_cave = (int64_t)((cave + 0x920) - (m->base + 0x38df08)) / 4;
+    int64_t b2_back    = (int64_t)((m->base + 0x38df0c) - (cave + 0x934)) / 4;
+    if (b1_to_cave < -(1LL << 25) || b1_to_cave >= (1LL << 25) || b2_to_cave < -(1LL << 25) || b2_to_cave >= (1LL << 25)) return;
+    uint32_t hook1[6] = {
+        0x58000209u,                                      // ldr x9, [pc, #0x40] (cave+0x940)
+        0xbd400130u,                                      // ldr s16, [x9]
+        0x1e202208u,                                      // fcmp s16, #0.0
+        0x1e28ce08u,                                      // fcsel s8, s16, s8, gt
+        0xf9407a69u,                                      // ldr x9, [x19, #0xf0] (orig)
+        0x14000000u | ((uint32_t)b1_back & 0x03ffffffu),  // b main+0x38de30
+    };
+    uint32_t hook2[6] = {
+        0x5800010au,                                      // ldr x10, [pc, #0x20] (cave+0x940)
+        0xbd400150u,                                      // ldr s16, [x10]
+        0xbd400120u,                                      // ldr s0, [x9] (orig)
+        0x1e202208u,                                      // fcmp s16, #0.0
+        0x1e20cd00u,                                      // fcsel s0, s8, s0, gt
+        0x14000000u | ((uint32_t)b2_back & 0x03ffffffu),  // b main+0x38df0c
+    };
+    memcpy(cave + 0x900, hook1, sizeof hook1);
+    memcpy(cave + 0x920, hook2, sizeof hook2);
+    memcpy(cave + 0x940, &rate_ptr, sizeof rate_ptr);
+    uint32_t j1 = 0x14000000u | ((uint32_t)b1_to_cave & 0x03ffffffu);
+    uint32_t j2 = 0x14000000u | ((uint32_t)b2_to_cave & 0x03ffffffu);
+    memcpy(m->base + 0x38de2c, &j1, 4);
+    memcpy(m->base + 0x38df08, &j2, 4);
+    __builtin___clear_cache((char *)(cave + 0x900), (char *)(cave + 0x948));
+    __builtin___clear_cache((char *)(m->base + 0x38de2c), (char *)(m->base + 0x38de30));
+    __builtin___clear_cache((char *)(m->base + 0x38df08), (char *)(m->base + 0x38df0c));
+    LOG("%s: DK Bananza live per-frame resolution selector active (0x38de2c/0x38df08 -> cave+0x900)", m->name);
+}
 static int text_patch_needs_cave(const module_t *m) {
+    if (dk_live_drs_supported(m)) return 1;
     const char *env = getenv("DM_TEXT_PATCH");
     if (!env || !*env || !DM_GAME_TEXT_PATCHES[0]) return 0;
     const char *p = DM_GAME_TEXT_PATCHES;
@@ -1018,6 +1065,7 @@ static void map_image(module_t *m, const char *dir) {
         uint64_t cave_sz = (text_patch_needs_cave(m) && pre >= m->patch_len + 0x4000ull) ? 0x4000ull : 0;
         uint8_t *cave_ptr = cave_sz ? (m->base - cave_sz) : NULL;
         text_patch_apply(m, cave_ptr);
+        install_dk_live_drs(m, cave_ptr);
         if (bl && mprotect(m->base + m->back_off, bl, PROT_READ | PROT_EXEC)) die("%s mprotect back patch", m->name);
         uint64_t rx = (m->text_end + 0x3FFF) & ~0x3FFFull;
         if (mprotect(m->base, rx, PROT_READ | PROT_EXEC)) die("%s mprotect text", m->name);
@@ -1035,6 +1083,7 @@ static void map_image(module_t *m, const char *dir) {
     if (!slot) module_slack(m);
     memcpy(m->base, raw, sz); free(raw); install_key_page(m);
     text_patch_apply(m, cave_sz ? a : NULL);
+    install_dk_live_drs(m, cave_sz ? a : NULL);
     if (cave_sz && mprotect(a, cave_sz, PROT_READ | PROT_EXEC)) die("%s mprotect cave", m->name);
     uint64_t rx = (m->text_end + 0x3FFF) & ~0x3FFFull;
     if (mprotect(m->base, rx, PROT_READ | PROT_EXEC)) die("%s mprotect text", m->name);
