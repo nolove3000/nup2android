@@ -22,7 +22,8 @@ def function(src, decl):
     return src[start:pos]
 
 ex, tx = EXEC.read_text(), TEX.read_text()
-decl = tx[tx.index("uint64_t g_samp_gen ="):tx.index("static pthread_mutex_t g_rmu")]
+start = tx.index("uint64_t g_samp_gen =")
+decl = tx[start:tx.index("uint64_t mtl_samp_seq(void)", start)]
 jobdecl = next(line for line in tx.splitlines() if line.startswith("static struct { uint64_t id, refs, sampler_seq, texture_seq; } *g_registry_jobs;"))
 actual = "\n".join(function(tx, d) for d in (
     "static int registry_job_sampler_seq(",
@@ -30,6 +31,7 @@ actual = "\n".join(function(tx, d) for d in (
     "static const samp_par *samp_at(int sid, uint64_t seq) {",
     "static const samp_par *samp_job_at(int sid) {",
     "VkSampler vk_samp_by_id(",
+    "VkSampler vk_samp_at(int sid, uint64_t seq, int nearest) {",
 ))
 cache = function(ex, "static VkSampler samp_cached(")
 prefix = r"""
@@ -46,7 +48,7 @@ typedef void *VkSampler;
 #define VK_NULL_HANDLE NULL
 #define LOG(...) ((void)0)
 #define die(...) abort()
-static uint64_t current_job;
+static uint64_t current_job, g_set_epoch = 1;
 static int logical;
 int nvn_logical_queues_on(void) { return logical; }
 uint64_t nvn_replaying_job(void) { return current_job; }
@@ -97,6 +99,13 @@ int main(void) {
     uint64_t newest_gen = g_samp_gen;
     logical = 0; current_job = 2;
     equal(3, 11);               /* resolves old version at already-new generation */
+    /* Explicit sequences must follow the recorded bind, independent of job. */
+    for (unsigned repeat = 0; repeat < 2; repeat++) {
+        assert((uintptr_t)samp_snapshot_cached(3, 2, 0) == 21);
+        assert((uintptr_t)samp_snapshot_cached(3, 1, 0) == 11);
+        assert(samp_snapshot_cached(3, 1, 1) == vk_samp_at(3, 1, 1));
+        g_set_epoch++;
+    }
     unsigned before = native_lookups;
     for (int i = 0; i < 64; i++) equal(3, 11);
     assert(native_lookups == before); /* preserve same-job cheap cache hits */
@@ -139,7 +148,7 @@ int main(void) {
     printf("sampler snapshot cache: %u actual-source checks PASS; FIFO/logical/inline, history, generation, collisions, hits\n", checks);
 }
 """
-code = prefix + decl + "\n" + jobdecl + "\n" + actual + "\n" + suffix.replace("CACHE", cache)
+code = prefix + decl + "\n" + jobdecl + "\n" + actual + "\n" + suffix.replace("CACHE", cache + "\n" + function(ex, "static VkSampler samp_snapshot_cached("))
 OUT.mkdir(parents=True, exist_ok=True)
 resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 c = OUT / "sampler-snapshot-cache.c"

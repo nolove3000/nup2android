@@ -1058,6 +1058,12 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Found on:** final review of the [NieR geometry integration](../../dm/games/010056B015FE8000/README.md#geometry-optimization-review), against main's existing geometry-feedback implementation; no game-specific condition is involved.
 - **Check:** `t_geometry_feedback` replays actual capture, geometry, compaction, feedback pause/resume and rasterization with GPU readback. Its oracle checks every emitted vertex and saved count, excludes the draw made while paused, and runs with raster discard both enabled and disabled.
 
+### Native aligned halfword stores in translated geometry shaders
+
+Android's experimental `DM_SPV_GS_U16=1` is off by default. Only use it with a verified translated stream where concurrent invocations write distinct 16-bit elements, all offsets have the same parity per buffer, and no other binding or stage aliases those writes. For example, a primitive can reserve a unique range by incrementing a counter, then write consecutive indices into that range. The matcher recognizes the compact translator helper. It cannot prove the allocation or aliasing contract from the helper alone. Never use this switch for general atomic updates.
+
+With the Vulkan 1.1 feature chain enabled and `storageBuffer16BitAccess`, the renderer adds a second view of the same binding with two-byte stride. Aligned writes truncate the value and store it directly. The original compare-exchange loop handles odd offsets. Unrecognized modules, external replacements and shaders using primitive claims retain their original code. The diagnostic line contains `native aligned GS halfword stores`. Check it before comparing warmed runs on an isolated profile. The Android host tests in `tests/test_vk_gs_u16.py` validate a synthetic transformed module and reject mutations to its retry loop.
+
 ### Packed subword stores use atomic observations throughout
 
 - **Symptom:** a normal load seeds a compare-exchange loop on a packed 32-bit word that adjacent byte or halfword writers share.

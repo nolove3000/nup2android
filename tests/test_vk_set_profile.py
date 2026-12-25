@@ -41,7 +41,10 @@ int main(void) {
     unsetenv("DM_VK_SET_PROFILE"); g_tex_frame=100;
     set_profile_poll(); assert(!g_set_profile_end&&!set_profile_row(2,&s));
     setenv("DM_VK_SET_PROFILE","invalid",1); set_profile_poll(); assert(!g_set_profile_end);
-    setenv("DM_VK_SET_PROFILE","1",1); set_profile_poll();
+    setenv("DM_VK_SET_PROFILE","1",1);
+    setenv("DM_VK_SET_PROFILE_START","100",1);
+    g_tex_frame=99; set_profile_poll(); assert(!g_set_profile_end);
+    g_tex_frame=100; set_profile_poll(); unsetenv("DM_VK_SET_PROFILE_START");
     assert(g_set_profile_first==101&&g_set_profile_end==165&&!set_profile_row(2,&s));
     set_profile_t *first=NULL;
     for(g_tex_frame=101;g_tex_frame<165;g_tex_frame++) {

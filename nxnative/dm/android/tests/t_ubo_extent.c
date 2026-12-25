@@ -32,7 +32,25 @@ static void expect(const char *name, uint32_t extent) {
     if (out[21] != extent) { fprintf(stderr, "%s: got %u, expected %u\n", name, out[21], extent); abort(); }
     checks++;
 }
+static void second_block(void) {
+    EMIT(71, 22, 34, 0); EMIT(71, 22, 33, 24); EMIT(59, 7, 22, 2);
+    EMIT(65, 8, 23, 22, 10, 12); EMIT(61, 3, 24, 23);
+}
+static void expect_pair(uint32_t first, uint32_t second) {
+    uint32_t out[32];
+    vk_spv_ubo_extents(words, count, 0, out, 32);
+    assert(out[21] == first && out[24] == second);
+    checks++;
+}
 static void tests(void) {
+    fixture(); second_block(); expect_pair(2192, 64);
+    EMIT(83, 9, 25, 18); expect_pair(0, 64);   // only the first pointer escaped
+    fixture(); second_block(); find(65, 2, 23)[5] = 31; expect_pair(2192, 0);
+    fixture(); second_block(); EMIT(9999, 18, 23); expect_pair(0, 0);
+    fixture(); second_block(); find(61, 2, 24)[2] = 18; expect_pair(0, 64);   // another load mentions the first pointer
+    fixture(); EMIT(9999, 23); second_block(); expect_pair(2192, 0);   // forward reference
+    fixture(); second_block(); EMIT(71, 25, 34, 0); EMIT(71, 25, 33, 24); expect_pair(2192, 0);
+
     fixture(); expect("constant scalar read, rounded to vec4", 2192);
     fixture(); find(65, 2, 18)[0] = (7u << 16) | 66; expect("in-bounds chain", 2192);
     fixture(); uint32_t *ac = find(65, 2, 18); size_t pos = (size_t)(ac - words); ac[0] = (6u << 16) | 65; ac[1] = 8;

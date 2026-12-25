@@ -36,7 +36,9 @@ static void fd_storage_report(void) {
 static int fd_storage_refuse(int why) { g_fstorage_n[why]++; return 0; }
 static int fd_storage_plan_make(fd_storage_plan *out) {
     g_fstorage_n[FS_CANDIDATE]++;
-    memset(out, 0, sizeof *out); out->lo = out->hi = -1;
+    // The active offset prefix is copied below. Only hash_mask entries
+    // are read, and a refused plan never reaches the binder or verifier.
+    out->stages = out->changed = out->hash_mask = 0; out->lo = out->hi = -1;
     if (!g_fast_storage || !g_fd.ok || !lane_quiet() || g_x_nosetmemo || g_x_setverify ||
         g_x_nosetc || g_x_nodrvc || g_x_nobc || !g_buffer_memo || g_var_now || vk_ubd_pending() ||
         g_fd.nsets < 1 || g_fd.nsets > VK_NSETS || g_fd.ndofs > 3 * 96 ||
@@ -56,7 +58,8 @@ static int fd_storage_plan_make(fd_storage_plan *out) {
     memcpy(out->dofs, g_fd.dall, (size_t)g_fd.ndofs * sizeof(uint32_t));
     for (int st = 0; st < 3; st++) {
         vkshader_t *s = S.sh[st];
-        int changed = memcmp(S.ssbo[st], g_fd.ssbo[st], sizeof g_fd.ssbo[st]) != 0;
+        int changed = g_fd.stage_gen[st] != g_ssbo_gen[st] &&
+                      memcmp(S.ssbo[st], g_fd.ssbo[st], sizeof g_fd.ssbo[st]) != 0;
         if (changed) out->changed |= 1u << st;
         if (!s) continue;
         if (s->storage_images != 2 || s->gs_claim_invocations || s->ntbl || !fd_shader(s))
@@ -68,7 +71,9 @@ static int fd_storage_plan_make(fd_storage_plan *out) {
             g_fd.at[s->set] > g_fd.ndofs || s->ndyn > g_fd.ndofs - g_fd.at[s->set] ||
             g_fd.at[s->set + 1] - g_fd.at[s->set] != s->ndyn)
             return fd_storage_refuse(FS_CONTEXT);
-        uint32_t offsets[96];
+        // The bounds above cover all ndyn writes. Resolve straight into
+        // this private plan, keeping the live binding untouched on failure.
+        uint32_t *offsets = out->dofs + g_fd.at[s->set];
         if (!set_memo_get(st, s, offsets)) return fd_storage_refuse(FS_MEMO);
         const set_memo_t *m = g_smcur[st];
         if (m->set != g_fd.sets[s->set]) return fd_storage_refuse(FS_SET);
@@ -76,7 +81,6 @@ static int fd_storage_plan_make(fd_storage_plan *out) {
             return fd_storage_refuse(FS_NUMERIC);
         out->hash[st] = m->h; out->hash_mask |= 1u << st;
         if (refresh) out->stages |= 1u << st;
-        if (s->ndyn > 0) memcpy(out->dofs + g_fd.at[s->set], offsets, (size_t)s->ndyn * sizeof(uint32_t));
     }
     // Pool backing or concurrent registry changes during resolution require the
     // full path. No Vulkan descriptor bind has happened on any refusal.
@@ -153,6 +157,7 @@ static void fd_storage_apply(VkCommandBuffer cb, const fd_storage_plan *p) {
     if (p->stages) vk_readback_unknown();
     for (int st = 0; st < 3; st++) if (p->changed & (1u << st))
         memcpy(g_fd.ssbo[st], S.ssbo[st], sizeof g_fd.ssbo[st]);
+    memcpy(g_fd.stage_gen, g_ssbo_gen, sizeof g_fd.stage_gen);
     g_fd.ssbo_gen = g_ssbo_gen[0] + g_ssbo_gen[1] + g_ssbo_gen[2];
     g_fstorage_n[FS_TAKEN]++;
 }

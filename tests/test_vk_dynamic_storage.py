@@ -35,8 +35,10 @@ class DynamicStorage(unittest.TestCase):
         memo_buffer = execute[start:execute.index('\n}\n', start) + 3]
         start = execute.index('static int set_memo_get(')
         memo_get = execute[start:execute.index('\n}\n', start) + 3]
+        start = execute.index('static inline set_memo_t *set_memo_slot(')
+        memo_slot = execute[start:execute.index('\n}\n', start) + 3]
         memo_type = next(x for x in execute.splitlines() if x.startswith('typedef struct ') and x.endswith(' set_memo_t;'))
-        memo_pos = next(x for x in execute.splitlines() if x.strip().startswith('for (int c = 0; c < ncb; c++) { m->cpos[c]')).rstrip()[:-2]
+        memo_pos = 'for (int c = 0; c < ncb; c++) { ' + next(x for x in execute.splitlines() if x.strip().startswith('m->cpos[c] = 0xff;')).strip() + ' }'
         code = r'''
 #ifdef __clang__
 #pragma clang diagnostic ignored "-Wunknown-warning-option"
@@ -52,7 +54,7 @@ DECLARATIONS
 typedef struct { uint64_t pool; int64_t off, size; } stimg_t;
 typedef struct { int stage,nbind,ndyn,setmemo;uint64_t ro_ubo_mask;const dmsv_bind *b;uint8_t dyn[96],tbl[96]; } vkshader_t;
 static struct { uint64_t bind_sig[6]; } S;
-static struct { int dyn_ssbo,turnip,nat_on;uint32_t tu_dyn_slot;struct {VkPhysicalDeviceLimits limits;} props; } V;
+static struct { int dyn_ssbo,turnip,nat_on,ubo_state_on;uint32_t tu_dyn_slot;struct {VkPhysicalDeviceLimits limits;} props; } V;
 static VkDescriptorType desc_type(int d) {assert(d==RD_UBO || d==RD_SSBO);return d==RD_SSBO?VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;}
 static VkShaderStageFlags stage_flag(int stage) {(void)stage;return VK_SHADER_STAGE_VERTEX_BIT;}
 #define VKRED_ONCE(...) ((void)0)
@@ -67,9 +69,7 @@ static uint64_t g_memo_push=1,g_memo_why[10];
 int g_memo_log=0;
 static uint64_t g_set_epoch,g_ssbo_gen[6],g_ubo_gen[6],g_tex_gen,g_samp_gen,g_ubd_gen,g_num_um,g_num_im;
 static uint32_t g_draw_binst;static int g_buffer_memo=1;
-static inline set_memo_t *set_memo_slot(int st, const vkshader_t *s) {
- uint64_t x = (uint64_t)(uintptr_t)s * 0x9E3779B97F4A7C15ull ^ S.bind_sig[st] ^ (uint64_t)g_draw_binst * 0xC2B2AE3D27D4EB4Full;
- x ^= x >> 29; return &g_smt[st][(x * 0xD6E8FEB86659FD93ull >> 40) % MEMO_N]; }
+MEMO_SLOT
 static inline int xubo_dyn(const vkshader_t *s, int i) { (void)s; (void)i; return 0; }
 static inline void ro_ubo_clamp_range(VkDescriptorBufferInfo *d) { (void)d; }
 static VkDescriptorBufferInfo g_draw_claim;
@@ -155,7 +155,7 @@ int main(void) {
  return 0;
 }
 '''
-        for name, value in [('DECLARATIONS', '\n'.join(declarations)), ('HELPERS', helpers), ('OFFSET', offset), ('LAYOUT', layout), ('BIND', bind), ('MEMO_TYPE', memo_type), ('MEMO_BUFFER', memo_buffer), ('MEMO_GET', memo_get), ('MEMO_POS', memo_pos)]:
+        for name, value in [('MEMO_SLOT', memo_slot), ('DECLARATIONS', '\n'.join(declarations)), ('HELPERS', helpers), ('OFFSET', offset), ('LAYOUT', layout), ('BIND', bind), ('MEMO_TYPE', memo_type), ('MEMO_BUFFER', memo_buffer), ('MEMO_GET', memo_get), ('MEMO_POS', memo_pos)]:
             code = code.replace(name, value)
         target = ROOT / 'target/tests'; target.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix='dynamic-storage-', dir=target) as folder:

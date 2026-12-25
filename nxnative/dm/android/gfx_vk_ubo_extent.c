@@ -23,7 +23,12 @@ static int pointer_to(const uint32_t *w, const id_info *ids, uint32_t bound, uin
     const uint32_t *p = definition(w, ids, bound, id, OP_TYPE_POINTER, 4);
     return p && p[2] == 2 && p[3] == pointee;   // Uniform storage
 }
-static uint32_t read_extent(const uint32_t *w, size_t nw, const id_info *ids, uint32_t bound, uint32_t root, uint32_t *pointers) {
+// Validate each block once, then collect chains and audit uses for every
+// binding together. A pointer has a single owner because definitions are
+// unique and only direct accesses to a variable are supported.
+typedef struct { uint32_t root, length, vector, scalar, high; } uniform_block;
+typedef struct { uint32_t owner, end; } uniform_pointer;   // owner is binding + 1, zero means untracked
+static int block_layout(const uint32_t *w, const id_info *ids, uint32_t bound, uint32_t root, uniform_block *b) {
     const uint32_t *var = definition(w, ids, bound, root, OP_VARIABLE, 4);
     const uint32_t *ptr = var ? definition(w, ids, bound, var[1], OP_TYPE_POINTER, 4) : NULL;
     const uint32_t *block = ptr ? definition(w, ids, bound, ptr[3], OP_TYPE_STRUCT, 3) : NULL;
@@ -40,44 +45,63 @@ static uint32_t read_extent(const uint32_t *w, size_t nw, const id_info *ids, ui
     uint32_t length;
     if (!constant_u32(w, ids, bound, array[3], &length) || !length) return 0;
 
-    memset(pointers, 0, (size_t)bound * sizeof *pointers);
-    pointers[root] = UINT32_MAX;   // a whole-block load is deliberately unsupported
-    // First collect direct, constant access chains. No pointer propagation is accepted; an alias is caught by the use audit below.
-    for (size_t at = 5; at < nw; at += w[at] >> 16) {
-        const uint32_t *p = w + at; uint32_t n = p[0] >> 16, op = p[0] & 0xffff;
-        if ((op != OP_ACCESS_CHAIN && op != OP_IN_BOUNDS_ACCESS_CHAIN) || n < 4 || p[3] != root) continue;
-        uint32_t member, row, component = 0;
-        if ((n != 6 && n != 7) || !constant_u32(w, ids, bound, p[4], &member) || member ||
-            !constant_u32(w, ids, bound, p[5], &row) || row >= length || row >= 4096 ||
-            (n == 7 && (!constant_u32(w, ids, bound, p[6], &component) || component >= 4)) ||
-            !pointer_to(w, ids, bound, p[1], n == 6 ? array[2] : vec[2]) || !p[2] || p[2] >= bound) return 0;
-        pointers[p[2]] = (row + 1) * 16;   // complete vec4, matching the host's uniform-copy granularity
-    }
+    b->length = length;
+    b->vector = array[2];
+    b->scalar = vec[2];
+    return 1;
+}
 
-    uint32_t high = 0;
+static void audit_blocks(const uint32_t *w, size_t nw, const id_info *ids, uint32_t bound,
+                         uniform_block *blocks, uniform_pointer *ptrs) {
+    // Collect all chains before auditing, including any referenced earlier in the stream.
     for (size_t at = 5; at < nw; at += w[at] >> 16) {
         const uint32_t *p = w + at; uint32_t n = p[0] >> 16, op = p[0] & 0xffff;
-        // These are declarations/debug metadata, never reads or pointer escapes. Entry-point interfaces can list Uniform variables in SPIR-V 1.4+.
-        if (op == OP_NAME || op == OP_MEMBER_NAME || op == OP_ENTRY_POINT || op == OP_DECORATE || op == OP_MEMBER_DECORATE ||
-            op == 17 || op == OP_CONSTANT) continue;   // capability enums and scalar constant values are literals, not pointer IDs
-        if (op == OP_VARIABLE && n == 4 && p[2] == root) continue;
-        if ((op == OP_ACCESS_CHAIN || op == OP_IN_BOUNDS_ACCESS_CHAIN) && n >= 4 && p[3] == root) continue;   // validated above
-        if (op == OP_LOAD && n >= 4 && p[3] < bound && pointers[p[3]]) {
-            // Only a load of the access chain's exact element type is understood; optional memory operands also stay conservative.
-            const uint32_t *ac = w + ids[p[3]].def;
-            const uint32_t *pt = definition(w, ids, bound, ac[1], OP_TYPE_POINTER, 4);
-            if (n != 4 || p[3] == root || !pt || p[1] != pt[3]) return 0;
-            if (pointers[p[3]] > high) high = pointers[p[3]];
+        if ((op != OP_ACCESS_CHAIN && op != OP_IN_BOUNDS_ACCESS_CHAIN) || n < 4 || p[3] >= bound) continue;
+        uint32_t owner = ptrs[p[3]].owner;
+        if (!owner || blocks[owner - 1].root != p[3]) continue;
+        uniform_block *b = &blocks[owner - 1];
+        uint32_t member, row, component;
+        if ((n != 6 && n != 7) || !constant_u32(w, ids, bound, p[4], &member) || member ||
+            !constant_u32(w, ids, bound, p[5], &row) || row >= b->length || row >= 4096 ||
+            (n == 7 && (!constant_u32(w, ids, bound, p[6], &component) || component >= 4)) ||
+            !pointer_to(w, ids, bound, p[1], n == 6 ? b->vector : b->scalar) || !p[2] || p[2] >= bound) {
+            b->length = 0;
             continue;
         }
-        // Treat every operand of any other instruction as a possible ID. Literal/ID coincidences can only refuse an optimization.
-        // This catches dynamic/secondary AccessChains, CopyObject, Phi/Select, function arguments, stores, pointer conversions and unknown extensions.
+        ptrs[p[2]] = (uniform_pointer){owner, (row + 1) * 16};
+    }
+
+    for (size_t at = 5; at < nw; at += w[at] >> 16) {
+        const uint32_t *p = w + at; uint32_t n = p[0] >> 16, op = p[0] & 0xffff;
+        if (op == OP_NAME || op == OP_MEMBER_NAME || op == OP_ENTRY_POINT || op == OP_DECORATE ||
+            op == OP_MEMBER_DECORATE || op == 17 || op == OP_CONSTANT) continue;
+        // An accepted use exempts only its own binding. Check the remaining
+        // operands for pointers owned by any other block, even for a load.
+        uint32_t accepted = 0;
+        if (op == OP_VARIABLE && n == 4 && p[2] < bound) accepted = ptrs[p[2]].owner;
+        if (n >= 4 && (op == OP_ACCESS_CHAIN || op == OP_IN_BOUNDS_ACCESS_CHAIN || op == OP_LOAD) &&
+            p[3] < bound && ptrs[p[3]].owner) {
+            uniform_pointer ptr = ptrs[p[3]];
+            uniform_block *b = &blocks[ptr.owner - 1];
+            if (op == OP_LOAD) {
+                if (n != 4 || !ptr.end) b->length = 0;   // whole blocks and optional memory operands
+                else {
+                    const uint32_t *ac = w + ids[p[3]].def;
+                    const uint32_t *pt = definition(w, ids, bound, ac[1], OP_TYPE_POINTER, 4);
+                    if (!pt || p[1] != pt[3]) b->length = 0;
+                    else if (ptr.end > b->high) b->high = ptr.end;
+                }
+                accepted = ptr.owner;
+            } else if (p[3] == b->root) accepted = ptr.owner;
+        }
+        // Unknown operations, secondary chains and pointer escapes force a full copy.
         for (uint32_t j = 1; j < n; j++) {
-            if (op == 12 && j == 4) continue;   // OpExtInst's instruction number is a literal; every actual argument still counts
-            if (p[j] < bound && pointers[p[j]]) return 0;
+            if (op == 12 && j == 4) continue;   // OpExtInst instruction number
+            if (p[j] >= bound) continue;
+            uint32_t owner = ptrs[p[j]].owner;
+            if (owner && owner != accepted) blocks[owner - 1].length = 0;
         }
     }
-    return high < 65536 ? high : 0;
 }
 void vk_spv_ubo_extents(const uint32_t *w, size_t nw, uint32_t set, uint32_t *bytes, size_t nb) {
     if (!bytes || nb > 65536) return;
@@ -85,9 +109,9 @@ void vk_spv_ubo_extents(const uint32_t *w, size_t nw, uint32_t set, uint32_t *by
     if (!w || nw < 5 || w[0] != 0x07230203 || nw > UINT32_MAX || !w[3] || w[3] > (1u << 20)) return;
     uint32_t bound = w[3];
     id_info *ids = calloc(bound, sizeof *ids);
-    uint32_t *pointers = calloc(bound, sizeof *pointers);
-    uint8_t *seen = calloc(nb ? nb : 1, 1);
-    if (!ids || !pointers || !seen) goto done;
+    uniform_pointer *ptrs = calloc(bound, sizeof *ptrs);
+    uniform_block *blocks = calloc(nb ? nb : 1, sizeof *blocks);
+    if (!ids || !ptrs || !blocks) goto done;
     // Validate all framing first: even a trailing malformed instruction makes every result unknown.
     for (size_t at = 5; at < nw;) {
         const uint32_t *p = w + at; uint32_t n = p[0] >> 16, op = p[0] & 0xffff;
@@ -127,13 +151,23 @@ void vk_spv_ubo_extents(const uint32_t *w, size_t nw, uint32_t set, uint32_t *by
         }
         at += n;
     }
+    int any = 0;
     for (uint32_t id = 1; id < bound; id++) {
         const id_info *d = &ids[id];
         if ((d->flags & (F_SET | F_BINDING)) != (F_SET | F_BINDING) || d->set != set || d->binding >= nb) continue;
-        if (seen[d->binding]) { bytes[d->binding] = 0; continue; }   // aliased variables for one descriptor are not analyzed
-        seen[d->binding] = 1;
-        if (!(d->flags & F_BAD)) bytes[d->binding] = read_extent(w, nw, ids, bound, id, pointers);
+        uniform_block *b = &blocks[d->binding];
+        if (b->root) { b->length = 0; continue; }   // duplicate descriptor, even if one layout is unsupported
+        b->root = id;
+        if (!(d->flags & F_BAD) && block_layout(w, ids, bound, id, b)) {
+            ptrs[id].owner = d->binding + 1;
+            any = 1;
+        }
+    }
+    if (any) {
+        audit_blocks(w, nw, ids, bound, blocks, ptrs);
+        for (size_t i = 0; i < nb; i++)
+            if (blocks[i].length && blocks[i].high < 65536) bytes[i] = blocks[i].high;
     }
 done:
-    free(seen); free(pointers); free(ids);
+    free(blocks); free(ptrs); free(ids);
 }

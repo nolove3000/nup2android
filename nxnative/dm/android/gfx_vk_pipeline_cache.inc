@@ -302,7 +302,7 @@ int vk_prewarm_busy(void);
 // resident memory and the cache's size together are over it: the serialization makes the whole cache resident again (the staging file's pages, 170 MB for
 // Ocarina of Time), on top of a village that already stands at 6.2-6.5 GB. Put-off saves are tried again; the exit's and the warm-up's are not checked
 static int pcache_room(void) {
-    static long lim=-1; if (lim<0) { const char *e=getenv("DM_VK_PCACHE_SAVE_RSS_MB"); lim=e ? atol(e) : 6450; }
+    static long lim=-1; if (lim<0) { const char *e=getenv("DM_VK_PCACHE_SAVE_RSS_MB"); lim=e ? atol(e) : 9000; }
     if (lim<=0) return 1;
     FILE *f=fopen("/proc/self/statm","r"); long pages=0,res=0; if (f) { if (fscanf(f,"%ld %ld",&pages,&res)!=2) res=0; fclose(f); }
     uint64_t rss=(uint64_t)res*(uint64_t)sysconf(_SC_PAGESIZE), need=g_pcache_bytes ? g_pcache_bytes+(16u<<20) : (192u<<20);
@@ -310,7 +310,7 @@ static int pcache_room(void) {
     static int nl; if (nl++<20) VKLOG("vk: pipeline-cache save put off: %llu MB resident + %llu MB for the cache over DM_VK_PCACHE_SAVE_RSS_MB %ld",(unsigned long long)(rss>>20),(unsigned long long)(need>>20),lim);
     return 0;
 }
-// After a pipeline compiled where the replay waited for it (a [RED] MISSED compute kernel), a save soon: on its own thread, 3 s later (more misses meanwhile go
+// After a missed compute kernel or slow graphics compilation, a save soon: on its own thread, 3 s later (more misses meanwhile go
 // with it), once the start's load is past (the same DM_VK_PCACHE_SAVE_DELAY_S rule as the timer's saves; waited for, at most 10 minutes), at nice 10. Before, a
 // kernel missed in play reached the saved cache only with the next burst of 64 pipelines or the timer, and Ocarina of Time's sessions ended (force-stopped) with
 // the save in the middle of its serialization: the same kernels were missed again at the next start (2026-11-30). The write itself is a temporary file renamed
@@ -329,7 +329,9 @@ static void *pcache_miss_main(void *unused) {
     return NULL;
 }
 void vk_pipeline_cache_save_after_miss(void) {
-    static int on=-1; if (on<0) { const char *e=getenv("DM_VK_PCACHE_MISS_SAVE"); on=!(e && *e=='0'); }
+    // Replay and background graphics workers can arrive concurrently.
+    const char *e=getenv("DM_VK_PCACHE_MISS_SAVE");
+    int on=!(e && *e=='0');
     int z=0; if (!on || !V.pcache || !g_pcache_path[0] || !atomic_compare_exchange_strong(&g_pcache_miss_pending,&z,1)) return;
     pthread_t th; pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setdetachstate(&at,PTHREAD_CREATE_DETACHED);
     if (pthread_create(&th,&at,pcache_miss_main,NULL)) atomic_store(&g_pcache_miss_pending,0);

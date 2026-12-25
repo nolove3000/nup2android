@@ -2,7 +2,7 @@
 """Isolated A/B benchmark runner for Android ports.
 
 Protects the device daily-driver state (full pre-warmed vk_pipeline_cache.bin,
-vk_gpl_warm.done, env.txt, libdmhost.so, libvulkan_freedreno.so) by atomically
+the recorded graphics pipeline list and markers, vk_gpl_warm.done, env.txt, libdmhost.so, libvulkan_freedreno.so) by atomically
 moving files into a stash directory on the device before each test and
 unconditionally restoring them on exit (including Ctrl-C / errors).
 
@@ -25,6 +25,11 @@ import device  # noqa: E402
 STASH_REL = ".bench_daily_stash"
 CACHE_REL = ".bench_caches"
 TMP_DIR = "/data/local/tmp/nx2a_bench"
+# The renderer rewrites the pipeline roster and reads its crash markers even
+# when background compilation is disabled. Keep those files per tag too.
+ROSTER = "vk_pipelines.bin vk_pipelines.making vk_pipelines.skip vk_pipelines.suspect"
+BENCH_FILES = f"vk_pipeline_cache.bin {ROSTER}"
+DAILY_FILES = "vk_pipeline_cache.bin vk_gpl_warm.done vk_gpl_warm.at vk_compute_fill.done env.txt"
 
 
 def _adb_cmd():
@@ -107,11 +112,20 @@ def restore_daily():
     libdir = shlex.quote(app_lib_dir())
     pkg = shlex.quote(device.PKG)
     script = f"""
+set -e
 am force-stop {pkg} >/dev/null 2>&1 || true
 if [ -d {stash} ]; then
-  for name in vk_pipeline_cache.bin vk_gpl_warm.done vk_gpl_warm.at vk_compute_fill.done env.txt; do
-    rm -f {fdir}/"$name"
-    [ -e {stash}/"$name" ] && mv {stash}/"$name" {fdir}/"$name"
+  for name in {DAILY_FILES} {ROSTER}; do
+    # An interrupted stash can leave some files untouched. An explicit
+    # absence marker also makes restore idempotent after a partial restore.
+    if [ -e {stash}/"$name" ]; then
+      mv -f {stash}/"$name" {fdir}/"$name" || exit 1
+    elif [ -e {stash}/"$name.absent" ]; then
+      rm -f {fdir}/"$name" {stash}/"$name.absent" || exit 1
+    elif [ ! -e {TMP_DIR}/tracked ]; then
+      # Compatibility with stashes created before roster isolation.
+      case "$name" in vk_pipelines.*) ;; *) rm -f {fdir}/"$name" || exit 1 ;; esac
+    fi
   done
   if [ -f {TMP_DIR}/daily_libdmhost.so ]; then
     cp {TMP_DIR}/daily_libdmhost.so {libdir}/libdmhost.so
@@ -121,42 +135,45 @@ if [ -d {stash} ]; then
     cp {TMP_DIR}/daily_libvulkan_freedreno.so {libdir}/libvulkan_freedreno.so
     chmod 755 {libdir}/libvulkan_freedreno.so
   fi
-  rmdir {stash} 2>/dev/null || rm -rf {stash}
+  rmdir {stash} || exit 1
   echo RESTORED_DAILY
 else
   echo NO_STASH
 fi
 rm -rf {TMP_DIR}
 svc power stayon false >/dev/null 2>&1 || true
+if [ -e /sys/class/kgsl/kgsl-3d0/devfreq/min_freq ]; then echo 160000000 > /sys/class/kgsl/kgsl-3d0/devfreq/min_freq 2>/dev/null || su -c "echo 160000000 > /sys/class/kgsl/kgsl-3d0/devfreq/min_freq" </dev/null >/dev/null 2>&1 || true; fi
 """
-    out = sh(script, check=False).strip()
+    out = sh(script).strip()
     print(f"[bench] restore: {out}")
 
 
-def stash_daily(bench_tag, host_so, driver_so, extra_envs, gpu_freq_mhz):
-    if stash_exists():
-        sys.exit(
-            "[bench] Refusing to start: a previous bench stash already exists on device.\n"
-            "        Run `python3 devtools/bench_profile.py restore` first so daily-driver files are never overwritten."
-        )
+def stash_daily(bench_tag, host_so, driver_so, extra_envs, gpu_freq_mhz, *, prewarm_recorded=False):
     fdir = shlex.quote(device.FILES)
     stash = shlex.quote(f"{device.FILES}/{STASH_REL}")
     cdir = shlex.quote(f"{device.FILES}/{CACHE_REL}/{bench_tag}")
     libdir = shlex.quote(app_lib_dir())
     pkg = shlex.quote(device.PKG)
 
-    sh(f"mkdir -p {TMP_DIR}")
     if host_so:
         adb(["push", host_so, f"{TMP_DIR}/test_libdmhost.so"])
     if driver_so:
         adb(["push", driver_so, f"{TMP_DIR}/test_libvulkan_freedreno.so"])
 
+    # NOPREWARM is a presence check. Assigning it "0" still disables both
+    # workers. Leave it out when replaying a tag's recorded pipelines.
     env_lines = [
-        "DM_VK_PREWARM=0",
-        "DM_VK_NOPREWARM=1",
         "DM_VK_GPL_WARM=0",
         "DM_VK_COMPUTE_FILL=0",
+        # The host normally defers saves for 90 s. Short isolated passes are
+        # force-stopped, so waiting that long can discard the entire warm-up.
+        # An explicit --env later in the file still wins.
+        "DM_VK_PCACHE_SAVE_DELAY_S=5",
     ]
+    if prewarm_recorded:
+        env_lines.append("DM_VK_COMPUTE_MET_AHEAD=1")
+    else:
+        env_lines.extend(["DM_VK_PREWARM=0", "DM_VK_NOPREWARM=1"])
     if gpu_freq_mhz:
         env_lines.extend([
             "DM_GPU_FLOOR_AUTO=0",
@@ -169,11 +186,20 @@ def stash_daily(bench_tag, host_so, driver_so, extra_envs, gpu_freq_mhz):
     script = f"""
 set -e
 am force-stop {pkg} >/dev/null 2>&1 || true
-mkdir -p {stash} {cdir}
-for name in vk_pipeline_cache.bin vk_gpl_warm.done vk_gpl_warm.at vk_compute_fill.done env.txt; do
-  [ -e {fdir}/"$name" ] && mv {fdir}/"$name" {stash}/"$name"
+mkdir -p {cdir}
+touch {TMP_DIR}/tracked
+mkdir {stash}
+for name in {DAILY_FILES} {ROSTER}; do
+  if [ -e {fdir}/"$name" ]; then
+    mv {fdir}/"$name" {stash}/"$name"
+  else
+    touch {stash}/"$name.absent"
+  fi
 done
-[ -e {cdir}/vk_pipeline_cache.bin ] && mv {cdir}/vk_pipeline_cache.bin {fdir}/vk_pipeline_cache.bin
+# Keep the last successful run intact if the app exits or the link drops.
+for name in {BENCH_FILES}; do
+  if [ -f {cdir}/"$name" ]; then cp -p {cdir}/"$name" {fdir}/"$name"; fi
+done
 [ -f {stash}/env.txt ] && cp {stash}/env.txt {fdir}/env.txt || touch {fdir}/env.txt
 cat >> {fdir}/env.txt << 'EOF_BENCH_ENV'
 
@@ -199,8 +225,8 @@ def save_bench_cache(bench_tag):
     fdir = shlex.quote(device.FILES)
     cdir = shlex.quote(f"{device.FILES}/{CACHE_REL}/{bench_tag}")
     sh(
-        f"mkdir -p {cdir} && if [ -f {fdir}/vk_pipeline_cache.bin ]; then mv {fdir}/vk_pipeline_cache.bin {cdir}/vk_pipeline_cache.bin; fi",
-        check=False,
+        f'for name in {BENCH_FILES}; do if [ -f {fdir}/"$name" ]; then '
+        f'mv -f {fdir}/"$name" {cdir}/"$name" || exit 1; else rm -f {cdir}/"$name" || exit 1; fi; done',
     )
 
 
@@ -214,19 +240,36 @@ def run_pass(label, boot_s, presses, press_interval_s, measure_s, screenshot_out
     )
     time.sleep(boot_s)
     if presses > 0:
-        sh(f"i=0; while [ $i -lt {presses} ]; do input keyevent 96; i=$((i+1)); [ $i -lt {presses} ] && sleep {press_interval_s}; done; true")
+        # A failed launch can leave the previous app focused. Never send
+        # controller input to it, including when focus changes between presses.
+        sh(f"""
+pkg={pkg}
+i=0
+while [ "$i" -lt {presses} ]; do
+  focus=$(dumpsys window | sed -n '/mCurrentFocus=/p' | head -1)
+  case "$focus" in
+    *" $pkg/"*) ;;
+    *) echo "[bench] target window is not focused; stopping before button input" >&2; exit 1 ;;
+  esac
+  input keyevent 96 || exit 1
+  i=$((i+1))
+  if [ "$i" -lt {presses} ]; then sleep {press_interval_s}; fi
+done
+""")
         time.sleep(press_interval_s)
     time.sleep(measure_s)
-    if screenshot_out:
-        sh(f"screencap -p {TMP_DIR}/shot.png")
-        adb(["pull", f"{TMP_DIR}/shot.png", screenshot_out])
+    # Sample before screencap or a slow wireless transfer can affect timings.
     end_temp = device_temp_c()
     gpu_clk = sh("cat /sys/class/kgsl/kgsl-3d0/gpuclk 2>/dev/null || echo 0").strip()
     summary = sh(
         f"grep -E 'CRASH|timing up to frame|replay per frame|two-stage replay per frame' {fdir}/log.txt 2>/dev/null | tail -n 16",
         check=False,
     )
+    if screenshot_out:
+        sh(f"screencap -p {TMP_DIR}/shot.png")
     sh(f"am force-stop {pkg}", check=False)
+    if screenshot_out:
+        adb(["pull", f"{TMP_DIR}/shot.png", screenshot_out])
     print(f"[bench] {label} END: temp={end_temp:.1f} C, gpuclk={gpu_clk}")
     print(summary.strip())
     return summary
@@ -252,8 +295,20 @@ def cmd_restore(_args):
 
 
 def cmd_run(args):
+    # A refused run must never enter the restore handler. The binary backups
+    # are shared across packages, so reserve their directory before uploading.
+    if stash_exists():
+        sys.exit("[bench] Existing daily stash. Check for an active benchmark before using restore.")
+    if not re.fullmatch(r"[a-zA-Z0-9_.-]+", args.tag) or args.tag in (".", ".."):
+        sys.exit("[bench] Use a single cache directory name for --tag.")
+    prewarm_recorded = getattr(args, "prewarm_recorded", False)
+    if prewarm_recorded and any(e.partition("=")[0] == "DM_VK_NOPREWARM" for e in args.env or []):
+        sys.exit("[bench] Remove DM_VK_NOPREWARM when using --prewarm-recorded. Even 0 disables it.")
+    if sh(f"mkdir {TMP_DIR} 2>/dev/null && echo OK || echo BUSY").strip() != "OK":
+        sys.exit("[bench] Cannot reserve the device benchmark directory. Check for an active run or interrupted restore.")
     try:
-        stash_daily(args.tag, args.host, args.driver, args.env or [], args.gpu_freq)
+        stash_daily(args.tag, args.host, args.driver, args.env or [], args.gpu_freq,
+                    prewarm_recorded=prewarm_recorded)
         if args.warm_s > 0:
             wait_cool(args.cool_to)
             run_pass("WARM PASS", args.boot_s, args.presses, args.press_interval, args.warm_s, None)
@@ -287,6 +342,8 @@ def main():
     rp.add_argument("--boot-s", type=int, default=16, help="Seconds to wait after launch before pressing A")
     rp.add_argument("--presses", type=int, default=5, help="Number of A presses (keyevent 96) to enter save")
     rp.add_argument("--press-interval", type=int, default=3, help="Seconds between A presses")
+    rp.add_argument("--prewarm-recorded", action="store_true",
+                    help="Allow recorded graphics and compute pipelines to build at startup. Leave full cache fills off.")
     rp.add_argument("--warm-s", type=int, default=0, help="Optional cold-cache warm pass seconds before measured pass")
     rp.add_argument("--measure-s", type=int, default=45, help="Steady-state measurement seconds")
     rp.add_argument("--cool-to", type=float, default=55.0, help="Wait for SoC temp <= C before each pass (0 disables)")

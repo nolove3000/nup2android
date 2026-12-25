@@ -10,6 +10,55 @@ SOURCE = Path(__file__).resolve().parents[1] / 'nxnative/dm/android/gfx_vk_prese
 
 
 class PresentTiming(unittest.TestCase):
+    def test_two_refresh_pacing(self):
+        cc = shutil.which('cc') or shutil.which('clang')
+        if not cc:
+            self.skipTest('a C compiler is needed for the cadence check')
+        src = SOURCE.read_text(encoding='utf-8')
+        functions = ''.join(src[src.index('static uint64_t ' + fn + '('):src.index('\n}', src.index('static uint64_t ' + fn + '(')) + 2] + '\n'
+                            for fn in ('vs_k', 'pace_snap', 'pace_pair'))
+        harness = r'''
+#include <assert.h>
+#include <stdint.h>
+#define VS_MIN_R 8000000ull
+static uint64_t g_pace_target, g_pace_ideal, g_pace_anchor, g_refresh_ns, g_pace_resync;
+''' + functions + r'''
+int main(void) {
+    const uint64_t r = 8215000, t = 16666666;
+    uint64_t now = 2000000000, prev = 0;
+    g_refresh_ns = r;
+    g_pace_anchor = now - 5*r;
+    for (unsigned i = 0; i < 3600; ++i) {
+        uint64_t submit = now + (i % 2 ? 1200000 : 0);
+        uint64_t d = pace_pair(submit, t);
+        assert(d > submit && d <= submit + 3*r);
+        assert((d + r/2 - g_pace_anchor) % r == 0);
+        if (prev) assert(d-prev == 2*r || d-prev == 3*r);
+        assert(g_pace_ideal == now + 5*r/2);
+        prev = d;
+        now += t;
+    }
+    assert(!g_pace_resync);
+    now += 500000000; // no catch-up burst after a stall
+    assert(pace_pair(now, t) > now);
+    assert(g_pace_resync == 1);
+    assert(pace_pair(now, 3*r) == 0 && !g_pace_target);
+    assert(pace_pair(now, r) == 0);
+    assert(pace_pair(now, 0) == 0);
+    g_refresh_ns = 4166667;
+    assert(pace_pair(now, 8333333) == 0);
+    g_refresh_ns = r;
+    assert(pace_pair(now, t) > now && g_pace_resync == 1);
+    assert(pace_pair(now, t) <= now + 3*r && g_pace_resync == 2);
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory(prefix='nx2a_cadence_') as tmp:
+            c, exe = Path(tmp) / 'check.c', Path(tmp) / 'check'
+            c.write_text(harness, encoding='utf-8')
+            subprocess.run([cc, '-std=c11', '-Wall', '-Wextra', '-Werror', str(c), '-o', str(exe)], check=True)
+            subprocess.run([str(exe)], check=True)
+
     def test_swapchain_recreated_on_window_resize(self):
         cc = shutil.which('cc') or shutil.which('clang')
         if not cc:

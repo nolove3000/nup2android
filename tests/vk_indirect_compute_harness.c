@@ -268,6 +268,30 @@ static void setup(int dynamic) {
 }
 int main(int argc, char **argv) {
     assert(argc==3); setup(atoi(argv[2])); uint64_t addr=(uintptr_t)cpu_args;
+    if (!strcmp(argv[1],"pool_slots")) {
+        // These two distinct pools share one 64 KiB slot. A hit must cover
+        // the entire requested range and must respect nested pools.
+        const uint64_t lo = 0x100000;
+        g_pool_slots = atoi(argv[2]);
+        g_pool[0] = (vkpool_t){.lo=lo,.hi=lo+0x8000,.end=lo+0x8000,.backed=1};
+        g_pool[1] = (vkpool_t){.lo=lo+0x8000,.hi=lo+0x10000,.end=lo+0x10000,.backed=1};
+        g_npool=2; g_pool_ord[0]=0; g_pool_ord[1]=1; g_pool_gen++;
+        for (int i=0;i<4;i++) {
+            assert(vk_pool_peek(lo+0x8010,16)==&g_pool[1]);
+            assert(vk_pool_of(lo+0x10,16)==&g_pool[0]);
+            assert(!vk_pool_peek(lo+0x7fff,2));
+        }
+        assert(!vk_pool_of(UINT64_MAX-7,16));
+        assert(vk_pool_of(lo+0x4010,16)==&g_pool[0]);
+        g_pool[0].has_inner=1;
+        g_pool[2]=(vkpool_t){.lo=lo+0x4000,.hi=lo+0x5000,.end=lo+0x5000,.backed=1};
+        g_pool_ord[1]=2; g_pool_ord[2]=1; g_npool++; g_pool_gen++;
+        assert(vk_pool_peek(lo+0x1000,16)==&g_pool[0]);
+        assert(vk_pool_of(lo+0x4010,16)==&g_pool[2]);
+        g_pool_ord[1]=1; g_npool--; g_pool_gen++;
+        assert(vk_pool_peek(lo+0x4010,16)==&g_pool[0]);
+        return 0;
+    }
     if (!strcmp(argv[1],"counts") || !strcmp(argv[1],"lifetime")) {
         make_pool(addr,addr+sizeof cpu_args,addr,addr+sizeof cpu_args,64);
         uint32_t offsets[96]; VkDescriptorSet graphics=cached_stage(0,&shader,offsets);

@@ -136,15 +136,24 @@ typedef struct { int kind;volatile uint32_t *val;uint32_t mode,v;uint64_t addr;u
 typedef struct { int ncq; } vksub_t;
 static vksub_t slot;static int g_cur=2,ends,writes,npost;
 static VkQueryPool g_cq=(VkQueryPool)(uintptr_t)7;
-static VkPipelineStageFlagBits stages[4];static uint32_t queries[4];static post_op reports[8];
+static VkPipelineStageFlagBits stages[CQ];static uint32_t queries[CQ];static post_op reports[CQ+1];
+static int resets;
+static VkCommandBuffer upload;
+static VkCommandBuffer vk_upload_cmd(void){return upload;}
+static void vkCmdResetQueryPool(VkCommandBuffer cb,VkQueryPool pool,uint32_t first,uint32_t count){
+ assert(cb==upload && cb && pool==g_cq && count==8);
+ assert(first==(uint32_t)(g_cur*CQ+writes) && writes==8*resets);
+ resets++;
+}
 static vksub_t *cur(void){return &slot;}
 static VkCommandBuffer vk_cmd(void){return (VkCommandBuffer)(uintptr_t)9;}
 static void vk_occ_end(void){ends++;}
-static void post(post_op p){assert(npost<8);reports[npost++]=p;}
-static void vkCmdWriteTimestamp(VkCommandBuffer cb,VkPipelineStageFlagBits stage,VkQueryPool pool,uint32_t query){assert(cb==vk_cmd()&&pool==g_cq&&writes<4);stages[writes]=stage;queries[writes++]=query;}
+static void post(post_op p){assert(npost<CQ+1);reports[npost++]=p;}
+static void vkCmdWriteTimestamp(VkCommandBuffer cb,VkPipelineStageFlagBits stage,VkQueryPool pool,uint32_t query){assert(cb==vk_cmd()&&pool==g_cq&&writes<CQ&&resets==writes/8+1);stages[writes]=stage;queries[writes++]=query;}
 REPORT
 int main(void){
  assert(NVN_COUNTER_TYPE_TIMESTAMP==0&&NVN_COUNTER_TYPE_TIMESTAMP_TOP==0x10);
+ upload=(VkCommandBuffer)(uintptr_t)10;
  mtl_sub_counter(100,NVN_COUNTER_TYPE_TIMESTAMP_TOP);
  mtl_sub_counter(116,NVN_COUNTER_TYPE_TIMESTAMP);
  assert(writes==2&&!ends&&slot.ncq==2);
@@ -155,6 +164,20 @@ int main(void){
  mtl_sub_counter(148,NVN_COUNTER_TYPE_INPUT_VERTICES);assert(ends==1&&writes==2&&reports[3].q==-1);
  slot.ncq=CQ;mtl_sub_counter(164,NVN_COUNTER_TYPE_TIMESTAMP_TOP);assert(writes==2&&reports[4].q==-1);
  g_cq=VK_NULL_HANDLE;slot.ncq=0;mtl_sub_counter(180,NVN_COUNTER_TYPE_TIMESTAMP);assert(writes==2&&reports[5].q==-1);
+ assert(resets==1);
+ g_cq=(VkQueryPool)(uintptr_t)7;
+ // Reuse this slot, then another. Change upload buffers across simulated
+ // submission splits without resetting earlier timestamp ranges.
+ for(int pass=0;pass<2;++pass){
+  g_cur=2+pass;slot.ncq=0;npost=writes=resets=0;
+  for(int i=0;i<CQ;++i){
+   upload=(VkCommandBuffer)(uintptr_t)(10+i/5);
+   mtl_sub_counter(200+i*16,NVN_COUNTER_TYPE_TIMESTAMP);
+   assert(queries[i]==(uint32_t)(g_cur*CQ+i) && reports[i].q==g_cur*CQ+i);
+  }
+  mtl_sub_counter(200+CQ*16,NVN_COUNTER_TYPE_TIMESTAMP_TOP);
+  assert(writes==CQ && resets==CQ/8 && reports[CQ].q==-1);
+ }
  return 0;
 }
 """.replace('COUNTERS',counter_enum).replace('REPORT',function(core,'void mtl_sub_counter('))

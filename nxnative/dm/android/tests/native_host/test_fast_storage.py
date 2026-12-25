@@ -75,10 +75,10 @@ def source_typedef(name):
 table_guard+=source_typedef("ring_slot")+source_typedef("tbl_ring_identity")+source_typedef("tbl_overflow_identity")
 table_guard+=next(x for x in exe.splitlines() if x.startswith("static struct { ring_slot slot; tbl_overflow_identity id;"))+"\n"
 table_guard+=r"""
-static int g_table_fast_draw=1,g_ring_on,g_ring_one,g_ring_cur=-1;
+static int g_table_fast_draw=1,g_ring_on,g_ring_one,g_ring_cur=-1,g_ring_cold;
 static uint64_t g_table_attempts,g_table_admitted,g_table_refused[TFR_COUNT];
 static uint64_t g_tbl_overflow_saved,g_tbl_overflow_hits,g_tbl_overflow_changed;
-enum {RING_N=6};static ring_slot g_ring[RING_N];
+enum {RING_N=6};static int g_ring_n=RING_N;static ring_slot g_ring[RING_N];
 static uint64_t g_tex_gen_why[4];static int g_pool_tex_base,g_pool_samp_base;
 static int vk_ubd_pending(void){return 0;} /* this fixture has no deferred writes */
 static uint64_t nvn_replaying_job(void){return 0;}
@@ -99,7 +99,7 @@ parts=[
  types,"\n",state,pkey,"\n",
  "\n".join(line for line in exe.splitlines() if line.startswith("static int g_fast_storage,") or line.startswith("static uint64_t g_fstorage_verify_hash["))+"\n",
  (Path(__file__).with_name("fast_storage_fixture.c")).read_text().split("/* PRODUCTION INSERT */")[1].split("/* MEMO INSERT */")[0],
- memo,function("storage_dynamic_offset"),function("fnv"),function("memo_buffer"),function("set_memo_ok"),
+ memo,function("ro_ubo_clamp_range"),function("storage_dynamic_offset"),function("fnv"),function("memo_buffer"),function("set_memo_ok"),
  function("xubo_dyn"),function("set_memo_get"),function("stage_set"),fd,function("fd_shader"),function("fd_reads_ssbo"),table_guard,function("fd_same"),
  (source/"gfx_vk_fast_storage.inc").read_text(),game,
  (Path(__file__).with_name("fast_storage_fixture.c")).read_text().split("/* MEMO INSERT */")[1]

@@ -1,4 +1,6 @@
 #version 450
+precision mediump int;
+precision highp float;
 // Snapdragon Game Super Resolution 1 (SGSR1, RGBA mode) direct-to-color-attachment fragment pass.
 // Eliminates the intermediate RGBA16F scratch image, compute->transfer barrier, and full-screen blit
 // on color-attachment-capable targets (e.g. B10G11R11 on DK Bananza & OoT, RGBA16F, RGBA8).

@@ -37,6 +37,9 @@ class OcclusionCounter(unittest.TestCase):
         wait = wait[wait.index('{') + 1:wait.index('    pthread_mutex_lock(&g_df_mu);')]
         code = r'''
 #include <stdint.h>
+#include <time.h>
+static int g_prof_on;
+static uint64_t g_prof3_ns[5];
 #include <stddef.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -138,6 +141,8 @@ COMPLETION
  s->npost=0;
 }
 static int mtl_wait(uint64_t fence,uint64_t timeout){(void)fence;(void)timeout;cpu_waits++;if(complete_on_wait)complete(cur(),cur()->nmain_used);return 1;}
+static int pass_times_on(void){return 0;}
+static int mtl_wait_prereset(uint64_t fence){return mtl_wait(fence,~0ull);}
 static void wait_fence(uint64_t fence){(void)fence;gpu_waits++;}
 static void recycle_wait(vksub_t *s){
 WAIT

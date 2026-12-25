@@ -22,11 +22,16 @@ def harness():
     source = (DM / 'android/gfx_vk_exec.c').read_text(encoding='utf-8')
     core = (DM / 'android/gfx_vk_core.c').read_text(encoding='utf-8')
     cache = next(line for line in source.splitlines() if 'g_drvc[DRVC];' in line)
+    recycle = function(core, 'static void slot_recycle(')
+    start = recycle.index('    // scratch blocks are kept')
+    assert recycle.index('mtl_wait(s->fence') < start and recycle.index('wait_fence(s->fence') < start
+    rewind = recycle[start:recycle.index('    descriptor_pools_reset(s);', start)]
+    idle = next(line for line in core.splitlines() if line.startswith('enum { SCRATCH_IDLE ='))
     scratch_type = next(line for line in core.splitlines() if line.endswith('} scratch_blk;'))
     scratch_size = next(line for line in core.splitlines() if line.startswith('#define SCRATCH_BLOCK '))
     hash_fn = function(source, 'static inline uint64_t fnv(').replace('fnv(', 'production_fnv(', 1)
     bda = next(line for line in core.splitlines() if line.startswith('#define BDA_ALLOC_FLAGS('))
-    start = source.index('_Static_assert(DMSH_C0_SSBO_MS')   # the compact graphics c0 key (drv_gkey, g_drvk, drv_graphics_key)
+    start = source.index('_Static_assert(DMSH_C0_SSBO_MS')   # the compact c0 keys
     graphics_key = source[start:source.index('\n}\n', source.index('static uint64_t drv_graphics_key(', start)) + 3]
     return r'''
 #include <vulkan/vulkan_core.h>
@@ -44,13 +49,16 @@ static uint64_t g_set_epoch = 1;
 static int g_x_nodrvc, g_drv_compact = 1, ounce;   /* g_drv_compact: graphics c0 by its key fields (DM_VK_DRV_COMPACT); ounce: an NVN2 game */
 static int dm_sdk_ounce(void) { return ounce; }
 static const char *vk_mem_tag;
+static int g_prof_on;
+static uint64_t g_prof3_ns[5], wall;
+static uint64_t mem_diag_ns(void) { return ++wall; }
 static void log_ignore(const char *f, ...) { (void)f; }
 #define VKLOG(...) log_ignore(__VA_ARGS__)
 static VkDeviceSize scratch_cap(void) { return 256u << 20; }
 enum { DRVC = 1024 };
 ''' + cache + '\n' + scratch_type + '\n' + scratch_size + r'''
 /* Only the slot fields vk_scratch uses; mapped bytes are owned by mocked Vulkan. */
-typedef struct { scratch_blk *blk; int nblk, capblk; } vksub_t;
+typedef struct { scratch_blk *blk; int nblk, capblk; uint64_t fence; } vksub_t;
 static vksub_t slot;
 static vksub_t *cur(void) { return &slot; }
 /* the native arena (gfx_vk_core.c): none here, vk_scratch takes the slot's scratch */
@@ -110,7 +118,21 @@ VKAPI_ATTR VkResult VKAPI_CALL vkMapMemory(VkDevice device, VkDeviceMemory memor
 #define POOL_USAGE (VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT)
 #define VKCHK(call) assert((call) == VK_SUCCESS)
 #define realloc move_metadata
-''' + bda + '\n' + function(core, 'void *vk_scratch(') + r'''
+''' + bda + '\n' + function(core, 'static int scratch_spare(') + function(core, 'void *vk_scratch(') + r'''
+static uint64_t completed, g_scratch_freed;
+static uint64_t vk_fence_done(void) { return completed; }
+static unsigned destroyed, released;
+VKAPI_ATTR void VKAPI_CALL vkDestroyBuffer(VkDevice d, VkBuffer b, const VkAllocationCallbacks *a) {
+    (void)d; (void)a; assert(b); destroyed++;
+}
+VKAPI_ATTR void VKAPI_CALL vkFreeMemory(VkDevice d, VkDeviceMemory m, const VkAllocationCallbacks *a) {
+    (void)d; (void)a; assert(m); released++;
+}
+''' + idle + r'''
+static void rewind_scratch(vksub_t *s) {
+''' + rewind + r'''
+}
+
 #undef realloc
 ''' + hash_fn + r'''
 /* An ordinary unit-test stub deliberately makes unequal inputs hash alike. */
@@ -253,7 +275,7 @@ static void growth(void) {
 static void live_range(void) {
     for (int bank=0;bank<=2;bank+=2) {
         clean(); ref first = get(5,bank,0); VkDeviceSize n=used();
-        expected_compare=bank ? 0x968 : DMSH_C0_SSBO_MS + 16 * DMSH_C0_SSBO_SLOTS;   /* through the mesh stage table */
+        expected_compare=bank ? 0x968 : g_drv_compact ? sizeof(drv_ckey) : DMSH_C0_SSBO_MS + 16 * DMSH_C0_SSBO_SLOTS;   /* through the mesh stage table */
         assert(same(first,get(5,bank,0)) && used()==n && comparisons==1);
     }
 }
@@ -270,15 +292,97 @@ int main(int argc, char **argv) {
     switch (atoi(argv[1])) {
     case 0: for (g_drv_compact = 1; g_drv_compact >= 0; g_drv_compact--) for (unsigned i = 0; i < 3; i++) changed(i); /* compact keys, then full bytes */
             g_drv_compact = 1; break;
-    case 1: for (unsigned i = 3; i < 10; i++) changed(i); changed(18); break;
+    case 1: for (g_drv_compact = 1; g_drv_compact >= 0; g_drv_compact--) {
+                for (unsigned i = 3; i < 10; i++) changed(i);
+                changed(18);
+            } break;
     case 2: for (unsigned i = 10; i < 14; i++) changed(i); break;
     case 3: for (unsigned i = 14; i < 18; i++) changed(i); changed(19); break;
-    case 4: banks(); break;
+    case 4: {
+        g_drv_compact = 0; banks();
+        clean(); g_drv_compact = 1;
+        /* A forced hash collision must not alias different compact key layouts. */
+        ref gfx = get(0, 0, 0), cs = get(5, 0, 0);
+        assert(!same(gfx, cs) && same(cs, get(5, 0, 0)));
+        assert(!same(cs, get(0, 0, 0)));
+        break;
+    }
     case 5: epochs(); break;
     case 6: disabled(); break;
     case 7: growth(); break;
     case 8: ordinary(); break;
-    case 9: live_range(); break;
+    case 9: live_range(); g_drv_compact=0; live_range(); break;
+    case 10: {
+        setenv("DM_VK_SCRATCH_SPARE_MB", "16", 1);
+        g_prof_on = 1;
+        VkBuffer b[3]; VkDeviceSize off;
+        for (unsigned i=0;i<3;i++) {
+            uint8_t *p = vk_scratch(SCRATCH_BLOCK, 16, &b[i], &off);
+            assert(!off); p[0] = 90+i;
+        }
+        assert(nbuffer==3 && slot.nblk==3);
+        assert(scratch_spare(&slot.blk[2],1) && !slot.blk[2].b);
+        assert(scratch_spare(&slot.blk[1],1) && !slot.blk[1].b);
+        slot.nblk=1;
+        assert(!scratch_spare(&slot.blk[0],1) && slot.blk[0].b==b[0]);
+        scratch_blk different={.size=SCRATCH_BLOCK+1};
+        assert(!scratch_spare(&different,0));
+        for (unsigned i=1;i<=2;i++) {
+            VkBuffer result;
+            uint8_t *p=vk_scratch(SCRATCH_BLOCK, 16, &result, &off);
+            assert(result==b[i] && !off && p[0]==90+i && nbuffer==3);
+        }
+        assert(g_prof3_ns[4]==2*SCRATCH_BLOCK && g_prof3_ns[3]==3*SCRATCH_BLOCK);
+        assert(g_prof3_ns[2]==3 && slot.blk[0].p[0]==90);
+        break;
+    }
+    case 11: case 12: case 13: {
+        int mode = atoi(argv[1]);
+        setenv("DM_VK_SCRATCH_SPARE_MB", mode == 11 ? "0" : "8", 1);
+        setenv("DM_VK_SCRATCH_KEEP", mode == 12 ? "1" : "0", 1);
+        VkBuffer b[3]; VkDeviceSize off;
+        for (unsigned i = 0; i < 3; i++) vk_scratch(SCRATCH_BLOCK, 16, &b[i], &off);
+        slot.fence = 10; completed = 9;
+        rewind_scratch(&slot);
+        assert(slot.nblk == 3 && !used() && !released);
+        completed = 10;
+        rewind_scratch(&slot);
+        assert(slot.nblk == (mode == 13 ? 2 : 3) && slot.blk[0].b == b[0]);
+        for (int i = 0; i < SCRATCH_IDLE; i++) rewind_scratch(&slot);
+        int retired = mode == 11 ? 2 : mode == 12 ? 0 : 1;
+        assert(slot.nblk == (mode == 12 ? 3 : 1));
+        assert(destroyed == (unsigned)retired && released == destroyed);
+        assert(g_scratch_freed == retired * (VkDeviceSize)SCRATCH_BLOCK);
+        if (mode == 13) {
+            vksub_t previous = slot;
+            slot = (vksub_t){0};
+            VkBuffer got;
+            vk_scratch(256, 16, &got, &off);
+            assert(got == b[2] && !off && nbuffer == 3 && slot.blk[0].idle == 0);
+            assert(previous.nblk == 1 && previous.blk[0].b == b[0]);
+            free(previous.blk);
+        }
+        break;
+    }
+    case 14: {
+        setenv("DM_VK_SCRATCH_SPARE_MB", "1024", 1);
+        scratch_blk over = {.size = (256ull << 20) + 1};
+        assert(!scratch_spare(&over, 1));
+        for (unsigned i = 1; i <= 32; i++) {
+            scratch_blk block = {.b = (VkBuffer)(uintptr_t)i, .size = i << 10};
+            assert(scratch_spare(&block, 1) && !block.b);
+        }
+        scratch_blk extra = {.b = (VkBuffer)(uintptr_t)33, .size = 1024};
+        assert(!scratch_spare(&extra, 1) && extra.b);
+        for (unsigned i = 1; i <= 32; i++) {
+            scratch_blk block = {.size = i << 10};
+            assert(scratch_spare(&block, 0) && (uintptr_t)block.b == i);
+            assert(!scratch_spare(&block, 0));
+        }
+        scratch_blk full = {.size = 256ull << 20};
+        assert(scratch_spare(&full, 1) && !scratch_spare(&extra, 1));
+        break;
+    }
     default: abort();
     }
     clean(); return 0;
@@ -323,6 +427,21 @@ class DriverCache(unittest.TestCase):
 
     def test_disabled_cache_skips_pointer_access(self):
         self.check_case(6)
+
+    def test_spare_buffers_retain_mapping_and_respect_budget(self):
+        self.check_case(10)
+
+    def test_spare_count_and_memory_caps(self):
+        self.check_case(14)
+
+    def test_disabled_reuse_preserves_idle_retirement(self):
+        self.check_case(11)
+
+    def test_keep_preserves_slot_ownership(self):
+        self.check_case(12)
+
+    def test_recycle_transfers_completed_blocks_and_retires_excess(self):
+        self.check_case(13)
 
     def test_scratch_growth_keeps_prior_copies(self):
         self.check_case(7)

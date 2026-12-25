@@ -10,6 +10,7 @@
 #include "gfx_vk_mesh_precision.h"
 #include "spv_gmcache.h"   // raw global memory helpers keep their last entry's range and delta in private words (droidplay #416)
 #include "spv_fsum.h"
+#include "spv_gs_u16.h"
 #include "spv_pack96.h"
 #include "spv_ro_ubo.h"   // float atomic adds to one word summed across the subgroup first, one invocation adding (droidplay 6bbfcc20)
 #include "spv_cdim.h"   // whether a compute shader reads its group counts from c0 (droidplay 6bbfcc20)
@@ -157,6 +158,34 @@ static uint32_t *bundle_spv(const bent *e, uint32_t *nw) {
     *nw = n / 4; return w;
 }
 
+// Decode compressed shader data while the game records commands. A worker
+// sees only immutable bundle entries. Replay owns all Vulkan objects and
+// never waits for a decode. A miss takes the original synchronous path.
+enum { SPV_AHEAD = 64, SPV_AHEAD_BYTES = 1 << 20 };
+typedef struct { const bent *entry; uint32_t *words, count; } ahead_slot;
+static ahead_slot ahead[SPV_AHEAD];
+static pthread_mutex_t ahead_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint8_t *ahead_seen;
+static _Atomic int ahead_active;
+
+// Only a ready decode transfers ownership. Also revoke a queued or
+// running job here, so its late result cannot replace the synchronous one.
+static uint32_t *ahead_take(const bent *entry, uint32_t *nw) {
+    if (!atomic_load(&ahead_active) || !entry->spv_size) return NULL;
+    uint32_t *words = NULL;
+    pthread_mutex_lock(&ahead_mu);
+    if (ahead_seen[entry - g_ent]) {
+        for (unsigned i = 0; i < SPV_AHEAD; i++) if (ahead[i].entry == entry) {
+            words = ahead[i].words;
+            *nw = ahead[i].count;
+            ahead[i] = (ahead_slot){0};
+            break;
+        }
+    } else ahead_seen[entry - g_ent] = 1;   // already requested synchronously
+    pthread_mutex_unlock(&ahead_mu);
+    return words;
+}
+
 // Run-time capture: a shader a draw needs that the bundle does not have is saved as DM_ROOT/captured_shaders/<key>.bin ("DMSC", u32 control length, u32 code length, the control
 // section as its key hashed it, the code area), and the porter translates the folder into the bundle at the next port (porter/pipeline.py, shader_vk.py --capture).
 // Xenoblade Chronicles 3 sets hundreds of programs whose code is in no game file (GLSLC outputs of its Firehawk effects, and vertex / pixel shaders of models: a machine near
@@ -199,6 +228,82 @@ static VkShaderStageFlags stage_flag(int st) {
     switch (st) { case 0: return VK_SHADER_STAGE_VERTEX_BIT; case 1: return VK_SHADER_STAGE_FRAGMENT_BIT; case 2: return VK_SHADER_STAGE_GEOMETRY_BIT;
                   case 3: return VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT; case 4: return VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT; default: return VK_SHADER_STAGE_COMPUTE_BIT; }
 }
+static pthread_cond_t ahead_cv = PTHREAD_COND_INITIALIZER;
+static uint64_t ahead_read, ahead_write;
+static void ahead_decode(ahead_slot *slot, const bent *entry) {
+    uint32_t count = 0, *words = bundle_spv(entry, &count);
+    pthread_mutex_lock(&ahead_mu);
+    // A demand or ring wrap during decompression revoked this slot.
+    if (slot->entry == entry) {
+        slot->words = words;
+        slot->count = count;
+        words = NULL;
+    }
+    pthread_mutex_unlock(&ahead_mu);
+    free(words);
+}
+static void *ahead_worker(void *arg) {
+    (void)arg;
+#ifdef __ANDROID__
+    pthread_setname_np(pthread_self(), "vk shader data");
+#endif
+    for (;;) {
+        pthread_mutex_lock(&ahead_mu);
+        while (ahead_read == ahead_write) pthread_cond_wait(&ahead_cv, &ahead_mu);
+        ahead_slot *slot = &ahead[ahead_read++ % SPV_AHEAD];
+        const bent *entry = slot->entry;
+        pthread_mutex_unlock(&ahead_mu);
+        if (entry) ahead_decode(slot, entry);
+    }
+    return NULL;
+}
+static void ahead_start(void) {
+    const char *e = getenv("DM_VK_SPV_AHEAD");
+    int n = e ? atoi(e) : 0;
+    if (n <= 0) return;
+    bundle_auto();
+    if (!g_bundle || !g_nent || !(ahead_seen = calloc(g_nent, 1))) return;
+    for (int i = 0; i < n && i < 2; i++) {
+        pthread_t tid;
+        if (pthread_create(&tid, NULL, ahead_worker, NULL)) break;
+        pthread_detach(tid);
+        atomic_store(&ahead_active, 1);
+    }
+    if (!atomic_load(&ahead_active)) { free(ahead_seen); ahead_seen = NULL; }
+}
+static void ahead_hint(const bent *entry) {
+    if (!entry || !entry->spv_size || entry->spv_size > SPV_AHEAD_BYTES) return;
+    pthread_mutex_lock(&ahead_mu);
+    if (!ahead_seen[entry - g_ent] && ahead_write - ahead_read < SPV_AHEAD) {
+        ahead_seen[entry - g_ent] = 1;   // at most one decode attempt per bundle entry
+        ahead_slot *slot = &ahead[ahead_write++ % SPV_AHEAD];
+        free(slot->words);
+        *slot = (ahead_slot){.entry = entry};
+        pthread_cond_signal(&ahead_cv);
+    }
+    pthread_mutex_unlock(&ahead_mu);
+}
+void mtl_nat_prog(const void *cmd, const void *prog, int stages) {
+    (void)cmd;
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, ahead_start);
+    if (!atomic_load(&ahead_active) || !prog) return;
+    const prog_t *p = prog;
+    if (p->magic != MAGIC('P', 'R', 'O', 'G') || !p->serial) return;
+    static __thread uint64_t recent[512];
+    uint64_t serial = p->serial;
+    uint64_t *prev = &recent[serial % 512];
+    if (*prev == serial) return;
+    uint64_t keys[6];
+    int nvn_program_known_keys(uint64_t serial, uint64_t keys[6]);
+    int n = nvn_program_known_keys(serial, keys);
+    *prev = serial;
+    for (int i = 0; i < n; i++) {
+        const bent *entry = find(keys[i]);
+        if (entry && (!stages || ((unsigned)stages & (1u << entry->stage)))) ahead_hint(entry);
+    }
+}
+
 static int set_of(int st) { return st >= 5 ? 0 : st + 1; }   // graphics stages after the texture table's set 0 (vk_tbl_dsl); 5 compute, 6 / 7: NVN2 task and mesh kernels, dispatched as compute (gfx_vk_exec.c mesh_draw)
 static VkDescriptorType desc_type(int d) {
     switch (d) { case RD_UBO: return VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; case RD_SSBO: return VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; case RD_SAMPLED: return VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
@@ -680,7 +785,8 @@ static vkshader_t *vk_shader_q(uint64_t key, int stage, int quiet) {
     if (!e) { nvn_hm_put(&g_shaders, &hk, (void *)1); pthread_mutex_unlock(&g_sh_mu);
               static int n; if (!quiet && n++ < 16) VKLOG("[RED] shader %016llx (stage %d) is not in the bundle", (unsigned long long)key, stage); return NULL; }
     pthread_mutex_unlock(&g_sh_mu);
-    uint32_t nw = 0, *w = bundle_spv(e, &nw);   // copied or decompressed outside the lock
+    uint32_t nw = 0, *w = ahead_take(e, &nw);
+    if (!w) w = bundle_spv(e, &nw);   // copied or decompressed outside the lock
     pthread_mutex_lock(&g_sh_mu);
     if ((s = nvn_hm_get(&g_shaders, &hk))) { pthread_mutex_unlock(&g_sh_mu); free(w); return s == (void *)1 ? NULL : s; }   // another thread made it meanwhile
     if (!w) { nvn_hm_put(&g_shaders, &hk, (void *)1); pthread_mutex_unlock(&g_sh_mu); return NULL; }
@@ -910,6 +1016,17 @@ static vkshader_t *vk_shader_q(uint64_t key, int stage, int quiet) {
               free(w); w = r; nw = rn; VKLOG("shader %016llx: replaced by %s (%u words)", (unsigned long long)key, rp, rn);
           } else { free(r); VKLOG("[RED] shader %016llx: %s is not SPIR-V; the bundle's code stays", (unsigned long long)key, rp); }
           fclose(rf); } }
+    // Run after the subgroup fallback. Keep the transformed base module for
+    // every variant, and never reinterpret an external replacement shader.
+    if (stage == 2 && V.gs_u16 && !s->gs_claim_invocations && !getenv("DM_VK_SPV_REPLACE")) {
+        uint32_t *half = NULL;
+        size_t words = spv_gs_u16(w, nw, &half);
+        if (words) {
+            VKLOG("shader %016llx: native aligned GS halfword stores (%u to %zu words)",
+                  (unsigned long long)key, (unsigned)nw, words);
+            free(w); w = half; nw = (uint32_t)words;
+        }
+    }
     spv_io_locs(w, nw, &s->in_locs, &s->out_locs);
     if (stage == 5) {   // whether it may read its group counts from c0 (the game's c0 and the driver segment: +4 and +0x200, dispatch); unsure counts as reading
         static int on = -1; if (on < 0) { const char *e = getenv("DM_VK_IND_CDIM"); on = !(e && *e == '0'); if (!on) VKLOG("DM_VK_IND_CDIM=0: every indirect dispatch copies its group counts into its c0"); }
@@ -945,10 +1062,10 @@ static vkshader_t *vk_shader_q(uint64_t key, int stage, int quiet) {
         int ds = !ro_ubo && storage_dynamic_binding(b, nsbuf, sdmax);
         s->dyn[i] = ds ? 2 : (uint8_t)du; s->ndyn += du || ds; nubo += du; nsbuf += ds;
         VkDescriptorType dt = ds ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC : du ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC : ro_ubo ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : desc_type(b->desc);
-        lr[nl] = V.nat_on && du && b->kind == RK_CBUF && b->reg >= 0 && b->reg < 16 ? (uint8_t)(1 + b->reg) : 0;   // (a game constant buffer in a dynamic slot: by address, gfx_vk_exec.c xubo_dyn)
+        lr[nl] = V.ubo_state_on && du && b->kind == RK_CBUF && b->reg >= 0 && b->reg < 16 ? (uint8_t)(1 + b->reg) : 0;   // (a game constant buffer in a dynamic slot: by address, gfx_vk_exec.c xubo_dyn)
         lb[nl++] = (VkDescriptorSetLayoutBinding){b->binding, dt, b->count ? b->count : 32, stage_flag(stage), NULL};
     }
-    s->dsl = shader_layout(lb, nl, V.nat_on ? lr : NULL); s->used = !t_warm;
+    s->dsl = shader_layout(lb, nl, V.ubo_state_on ? lr : NULL); s->used = !t_warm;
     nvn_hm_put(&g_shaders, &hk, s);
     pthread_mutex_unlock(&g_sh_mu);
     return s;

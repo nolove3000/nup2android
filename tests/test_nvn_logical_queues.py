@@ -112,13 +112,14 @@ uint64_t mtl_present(const tex_t *t,double period,const int crop[4]) { (void)per
 void mtl_present_wait(uint64_t t) { assert(t==77); }
 // hle_nvn.c expands a compact record (nxnative f02d0474c); this scheduler test records canonical ones only, so an expansion would be a harness error
 static size_t rec_expand(const uint8_t *rec,uint8_t *out) { (void)rec;(void)out; fprintf(stderr,"unexpected compact record\n"); abort(); }
+#define NQ_TEST_LAYOUT_VECTOR 1
 #include "nvn_queue.inc"
 
 HOST_SIGNAL
 
 // A recording's records: a control entry holds their address / 8 in 44 bits (nvn_obj.h ctl_e: every address below 2^47). A host with a 48-bit address space
 // (arm64 Linux, where stacks, the heap and ASan's fake stacks lie above 2^47) gives the records memory mapped below it, as the game's command memory is
-enum { CMD_BYTES = 2048, CMD_ARENA = 64 * CMD_BYTES };
+enum { CMD_BYTES = 2048, CMD_RECORDS = 64 * CMD_BYTES, CMD_ARENA = CMD_RECORDS + 4 * 65536 };
 typedef struct { uint8_t *bytes;size_t n; } commands;
 static uint8_t *cmd_arena(void) {
  static uint8_t *arena;if(arena)return arena;
@@ -130,7 +131,7 @@ static uint8_t *cmd_arena(void) {
  assert(arena);return arena;
 }
 static uint8_t *cmd_bytes(commands *c) {
- static size_t used;if(!c->bytes) { assert(used+CMD_BYTES<=CMD_ARENA);c->bytes=cmd_arena()+used;used+=CMD_BYTES; }
+ static size_t used;if(!c->bytes) { assert(used+CMD_BYTES<=CMD_RECORDS);c->bytes=cmd_arena()+used;used+=CMD_BYTES; }
  return c->bytes;
 }
 static void emit(commands *c,unsigned op,const void *data,size_t n) {
@@ -153,7 +154,331 @@ static void retired(void) {
   pthread_mutex_lock(&g_sub_mu);int left=registry_pins;pthread_mutex_unlock(&g_sub_mu);if(!left)return;usleep(100);
  }assert(0);
 }
+static void check_lookahead(void) {
+ // A link and a final chunk each end immediately before an inaccessible page.
+ // Exercise both priming and steady state even at maximum lookahead.
+ const size_t page=(size_t)sysconf(_SC_PAGESIZE);
+ assert(page<=65536 && CMD_RECORDS%page==0);
+ uint8_t *guard=cmd_arena()+CMD_RECORDS+page;
+ assert(!mprotect(guard,page,PROT_NONE));
+ assert(!mprotect(guard+2*page,page,PROT_NONE));
+ enum { COUNT=70 };
+ uint64_t *a=(uint64_t*)guard-COUNT-1,*b=(uint64_t*)(guard+2*page)-COUNT;
+ commands large={0},small={0};uint64_t data[4]={0};
+ for(int i=0;i<9;i++)emit(&large,OP_DRAW,data,sizeof data);
+ emit(&small,OP_DRAW,data,sizeof data);
+ for(int i=0;i<COUNT;i++) {
+    a[i]=ctl_e(CTL_CHUNK,large.bytes,large.n);
+    b[i]=ctl_e(CTL_CHUNK,small.bytes,CTL_ONE);
+ }
+ a[COUNT]=ctl_e(CTL_LINK,b,0);b[COUNT-1]|=CTL_LAST;
+ nq_job job={0};nq_flatten(&job,(void*)a);nq_end(&job);
+ nq_node *n=job.first;
+ assert(n && n->closed && !n->next && n->length==COUNT*(large.n+small.n)+8);
+ for(int i=0;i<COUNT;i++) {
+    assert(!memcmp(n->bytes+i*large.n,large.bytes,large.n));
+    assert(!memcmp(n->bytes+COUNT*large.n+i*small.n,small.bytes,small.n));
+ }
+ op_hdr end={OP_END,8};assert(!memcmp(n->bytes+n->length-8,&end,8));
+ nq_release_bytes(n);free(n);
+ assert(!mprotect(guard,page,PROT_READ|PROT_WRITE));
+ assert(!mprotect(guard+2*page,page,PROT_READ|PROT_WRITE));
+}
+static void check_copies(void) {
+ pthread_once(&nq_spare_once,nq_spare_init);
+ const char *expected=getenv("TEST_EXPECT_PREFETCH");
+ if(expected)assert(nq_prefetch==atoi(expected));
+ // Copy whole runs across a control-list boundary, stopping at an event and a wait.
+ commands c={0}, d={0}; uint64_t a[8]={0}; uint32_t word=0;
+ emit(&c,OP_BIND_UBO_SMALL,a,16);emit(&c,OP_DRAW_IDX,a,40);
+ event(&c,OP_SIGNAL_EVENT,&word,7);emit(&c,OP_BIND_TEX1,a,16);
+ emit(&d,OP_DRAW,a,32);emit(&d,OP_BIND_VBUF1,a,16);
+ size_t before=d.n;event(&d,OP_WAIT_EVENT,&word,7);size_t after=d.n;
+ emit(&d,OP_BIND_UBO,a,24);emit(&d,OP_DRAW_IDX,a,40);
+ uint64_t list[]={ctl_e(CTL_CHUNK,c.bytes,c.n),ctl_e(CTL_CHUNK,d.bytes,d.n)|CTL_LAST};
+ nq_job j={0};nq_flatten(&j,(void*)list);nq_end(&j);
+ nq_node *n=j.first,*wait=n->next,*end=wait->next;
+ assert(n->signal_count==1 && n->signals[0].event==&word && n->signals[0].value==7);
+ assert(n->closed && n->length==c.n+before+8 && !memcmp(n->bytes,c.bytes,c.n));
+ assert(!memcmp(n->bytes+c.n,d.bytes,before));
+ assert(wait->kind==NQ_EVENT && wait->event==&word && wait->value==7);
+ assert(end->closed && !end->next && end->length==d.n-after+8 && !memcmp(end->bytes,d.bytes+after,d.n-after));
+ for(n=j.first;n;) { nq_node *next=n->next;free(n->signals);nq_release_bytes(n);free(n);n=next; }
+ // Every fast record must also pass the capture walk without rewriting any bytes.
+ for(unsigned op=0;op<OP_COUNT_;++op) for(unsigned size=8;size<=64;size+=8) {
+    op_hdr h={op,size}; if(!nq_plain(h))continue;
+    uint64_t raw[8]={0},copy[8];memcpy(copy,raw,sizeof raw);
+    assert(cap_rec_fields(op,(uint8_t*)raw,size,&nq_snapshot_ops,&j));
+    assert(!memcmp(raw,copy,sizeof raw));
+ }
+ assert(!nq_plain((op_hdr){OP_DRAW_IDX,32}) && !nq_plain((op_hdr){OP_BIND_UBO,24}));
+ assert(!nq_plain((op_hdr){OPC_DRAW,32}) && !nq_plain((op_hdr){OP_FENCE_SYNC,16}));
+}
+static void *exercise_spares(void *arg) {
+ unsigned char data[8192];memset(data,(int)(uintptr_t)arg,sizeof data);
+ for(unsigned i=0;i<100;i++) {
+    nq_node n={0};for(unsigned k=0;k<16+i%26;k++) nq_bytes(&n,data,sizeof data);
+    for(size_t pos=0;pos<n.length;pos+=sizeof data) assert(!memcmp(n.bytes+pos,data,sizeof data));
+    nq_release_bytes(&n);
+ }
+ return NULL;
+}
+static void check_storage(void) {
+ nq_node n={0};nq_grow(&n,NQ_REUSE_MIN);uint8_t *first=n.bytes;nq_release_bytes(&n);
+ nq_node next={0};nq_grow(&next,NQ_REUSE_MIN);
+ if(nq_spare_on)assert(first==next.bytes);
+ assert(nq_spare_bytes==0);nq_release_bytes(&next);
+ pthread_t threads[4];
+ for(uintptr_t i=0;i<4;i++)assert(!pthread_create(&threads[i],NULL,exercise_spares,(void*)(i+1)));
+ for(int i=0;i<4;i++)assert(!pthread_join(threads[i],NULL));
+ size_t total=0;for(int i=0;i<NQ_REUSE_SLOTS;i++)total+=nq_spare[i].capacity;
+ assert(total==nq_spare_bytes && total<=NQ_REUSE_MAX && (total>0)==nq_spare_on);
+ // Force both cache limits and exhaust the cached blocks. No in-flight job may
+ // claim an allocation that's still owned by another job.
+ if(nq_spare_on) {
+    while(nq_spare_bytes) free(nq_take(NQ_REUSE_MIN).bytes);
+    nq_node full={0}, extra={0};
+    nq_grow(&full,NQ_REUSE_MAX);nq_grow(&extra,NQ_REUSE_MIN);
+    nq_release_bytes(&full);nq_release_bytes(&extra);
+    assert(nq_spare_bytes==NQ_REUSE_MAX);
+    nq_storage top=nq_take(NQ_REUSE_MAX);
+    assert(top.bytes==full.bytes && !nq_take(NQ_REUSE_MIN).bytes);
+    free(top.bytes);
+    nq_node nodes[NQ_REUSE_SLOTS+1]={0};
+    for(unsigned i=0;i<=NQ_REUSE_SLOTS;i++)nq_grow(&nodes[i],NQ_REUSE_MIN);
+    for(unsigned i=0;i<=NQ_REUSE_SLOTS;i++)nq_release_bytes(&nodes[i]);
+    assert(nq_spare_bytes==NQ_REUSE_SLOTS*NQ_REUSE_MIN);
+    while(nq_spare_bytes) free(nq_take(NQ_REUSE_MIN).bytes);
+ }
+}
+static void check_layout(void) {
+ // Exercise the exact vector lengths and their neighbors with an unaligned
+ // start and an allocation ending immediately after the final byte.
+ for (size_t len=72;len<=152;len+=8) {
+  uint8_t *left=malloc(len+8), *right=malloc(len+8);
+  assert(left && right);
+  for (size_t i=8;i<len+8;i++) left[i]=right[i]=(uint8_t)i;
+  assert(nq_layout_equal(left+8,right+8,len));
+  for (size_t i=8;i<len+8;i++) {
+   right[i]^=0x80;
+   assert(!nq_layout_equal(left+8,right+8,len));
+   right[i]^=0x80;
+  }
+  free(left);free(right);
+ }
+ // Identical writes across pieces and links disappear. Equal sizes with
+ // different data, partial stream updates and the bind after a cut survive.
+ commands base={0}, changed={0}, tail={0}, draw={0};
+ p_bind_vattr a={.n=2,.st={7,9}};
+ p_bind_vstream b={.n=2}; b.st[1].stride=32;
+ emit(&base,OP_BIND_VATTR,&a,16); emit(&base,OP_BIND_VSTREAM,&b,24);
+ a.st[1]=11; emit(&changed,OP_BIND_VATTR,&a,16);
+ b.n=1; emit(&changed,OP_BIND_VSTREAM,&b,16);
+ uint64_t args[6]={0}; emit(&draw,OP_DRAW_IDX,args,sizeof args);
+ static uint32_t word;
+ event(&tail,OP_WAIT_EVENT,&word,3);
+ uint64_t next[]={ctl_e(CTL_CHUNK,base.bytes,base.n),ctl_e(CTL_CHUNK,draw.bytes,draw.n),
+     ctl_e(CTL_CHUNK,changed.bytes,changed.n),ctl_e(CTL_CHUNK,base.bytes,base.n),
+     ctl_e(CTL_CHUNK,tail.bytes,tail.n),ctl_e(CTL_CHUNK,base.bytes,base.n)|CTL_LAST};
+ uint64_t first[]={ctl_e(CTL_CHUNK,base.bytes,base.n),ctl_e(CTL_CHUNK,draw.bytes,draw.n),ctl_e(CTL_LINK,next,0)};
+ int old=nq_layout; nq_layout=1;
+ nq_job j={0}; nq_flatten(&j,(const void *)first); nq_end(&j);
+ nq_layout=old;
+ nq_node *n=j.first;
+ size_t off=0;
+ commands *want[]={&base,&draw,&draw,&changed,&base};
+ for(unsigned i=0;i<5;i++){
+   assert(off+want[i]->n<=n->length && !memcmp(n->bytes+off,want[i]->bytes,want[i]->n));
+   off+=want[i]->n;
+ }
+ assert(n->length==off+8 && n->next->kind==NQ_EVENT && n->next->next==j.last);
+ assert(j.last->length==base.n+8 && !memcmp(j.last->bytes,base.bytes,base.n));
+ while(n){nq_node *after=n->next;free(n->bytes);free(n);n=after;}
+ // A matching first record must not hide a changed companion. Stop at
+ // the piece boundary even if a matching record follows it in memory.
+ commands pair={0};
+ a.st[1]=9; b.n=2; b.st[1].stride=64;
+ emit(&pair,OP_BIND_VATTR,&a,16); emit(&pair,OP_BIND_VSTREAM,&b,24);
+ for (int mode=1;mode<=2;mode++) {
+   uint64_t pairs[]={ctl_e(CTL_CHUNK,base.bytes,base.n),
+       ctl_e(CTL_CHUNK,base.bytes,base.n),ctl_e(CTL_CHUNK,base.bytes,24),
+       ctl_e(CTL_CHUNK,pair.bytes,pair.n),ctl_e(CTL_CHUNK,pair.bytes,pair.n)|CTL_LAST};
+   nq_job both={0};
+   nq_layout=mode; nq_flatten(&both,(const void *)pairs); nq_end(&both); nq_layout=old;
+   nq_node *node=both.first;
+   assert(node==both.last && node->length==base.n+pair.n-24+8);
+   assert(!memcmp(node->bytes,base.bytes,base.n));
+   assert(!memcmp(node->bytes+base.n,pair.bytes+24,pair.n-24));
+   free(node->bytes);free(node);
+ }
+ // Full-size layout pairs can be followed by a compact vertex buffer
+ // and either form of indexed draw. Preserve every payload byte and
+ // fall back for a changed stream or a new piece before the draw.
+ commands layouts={0}, binds={0}, draws={0};
+ uint8_t raw[136]={0};
+ emit(&layouts,OP_BIND_VATTR,raw,72);
+ emit(&layouts,OP_BIND_VSTREAM,raw,136);
+ raw[4]=13;
+ emit(&binds,OP_BIND_VBUF1,raw,16);
+ for (int indirect=0;indirect<=1;indirect++) {
+   draws.n=0;
+   raw[31]=17; raw[63]=42;
+   emit(&draws,OP_DRAW_IDX,raw,indirect?64:32);
+   commands series={0};
+   memcpy(cmd_bytes(&series),layouts.bytes,layouts.n);
+   memcpy(series.bytes+layouts.n,binds.bytes,binds.n);
+   memcpy(series.bytes+layouts.n+binds.n,draws.bytes,draws.n);
+   size_t cut=layouts.n+binds.n;
+   for(int split=0;split<=1;split++) for(int changed=0;changed<=1;changed++) {
+     series.bytes[layouts.n-1]=changed;
+     uint64_t stream[]={ctl_e(CTL_CHUNK,layouts.bytes,layouts.n),
+         ctl_e(CTL_CHUNK,series.bytes,split?cut:cut+draws.n),
+         ctl_e(CTL_CHUNK,draws.bytes,split?draws.n:0)|CTL_LAST};
+     nq_job test={0};nq_layout=2;nq_flatten(&test,(const void *)stream);nq_end(&test);nq_layout=old;
+     nq_node *node=test.first;
+     size_t kept=changed?144:0;
+     assert(node==test.last && node->length==cut+draws.n+kept+8);
+     assert(!memcmp(node->bytes,layouts.bytes,layouts.n));
+     assert(!memcmp(node->bytes+layouts.n,series.bytes+layouts.n-kept,kept+binds.n+draws.n));
+     free(node->bytes);free(node);
+   }
+ }
+ // First 64 writes differ. During the pause the game changes the binding
+ // back. The first write on resumption must survive, the next may disappear.
+ uint64_t pieces[321];
+ for(unsigned i=0;i<321;i++){
+   commands *v=(i<64 ? i%2 : i>=319) ? &changed : &base;
+   pieces[i]=ctl_e(CTL_CHUNK,v->bytes,24);
+ }
+ pieces[320]|=CTL_LAST;
+ nq_job later={0};
+ nq_layout=1; nq_flatten(&later,(const void *)pieces); nq_end(&later); nq_layout=old;
+ assert(later.first==later.last && later.first->length==320*24+8);
+ for(unsigned i=0;i<320;i++)assert(!memcmp(later.first->bytes+i*24,ctl_addr(pieces[i]),24));
+ free(later.first->bytes);free(later.first);
+ // The continuous mode remembers all the changing writes, including the
+ // first one in the pause above. Only the adjacent identical ones disappear.
+ nq_job full={0};
+ nq_layout=2; nq_flatten(&full,(const void *)pieces); nq_end(&full); nq_layout=old;
+ assert(full.first==full.last && full.first->length==66*24+8);
+ for(unsigned i=0;i<65;i++)assert(!memcmp(full.first->bytes+i*24,ctl_addr(pieces[i]),24));
+ assert(!memcmp(full.first->bytes+65*24,changed.bytes,24));
+ free(full.first->bytes);free(full.first);
+}
+
+static int check_stream(void) {
+    int stream = atoi(getenv("TEST_STREAM"));
+    enabled=1; frame_now=3;
+    queue_t a={.serial=1};
+    uint32_t word=0;
+    commands one={0},two={0},three={0};
+    mark(&one,11); mark(&two,22);mark(&three,33);
+    event(&two,OP_SIGNAL_EVENT,&word,7);
+    // Three 128 KiB pieces cross the thresholds in both modes. The
+    // remaining commands must stay in the same submission as the markers.
+    uint8_t *large = cmd_arena() + CMD_RECORDS;
+    memcpy(large, one.bytes, one.n);
+    ((op_hdr *)large)->size = 128u << 10;
+    uint64_t piece = ctl_e(CTL_CHUNK, large, 128u << 10);
+    for (int j = 0; j < 16; j++) {
+        int hold = (j / 2) % 2;
+        if (hold) nvn_queue_test_hold(1);
+        uint64_t entries[] = {piece, piece, piece, ctl_e(CTL_CHUNK, two.bytes, two.n),
+                              ctl_e(CTL_CHUNK, three.bytes, three.n) | CTL_LAST};
+        uint64_t handle=(uintptr_t)entries;
+        int before=nids;
+        sync_t done={0};
+        nvn_queue_submit(&a,1,&handle);
+        nvn_queue_fence(&a,&done);
+        if(hold) { assert(!nvn_sync_wait(&done,0));nvn_queue_test_hold(0); }
+        finish(&done);retired();
+        assert(nmarkers == 5*(j+1));
+        for (int i = 3; i <= 5; i++) assert(markers[nmarkers-i] == 11);
+        assert(markers[nmarkers-2] == 22 && markers[nmarkers-1] == 33);
+        assert(nids-before==1+stream);
+        assert(atomic_load(&last_fence)==j+1 && word==7);word=0;
+        assert(replay_ids[nids-1]==replay_ids[before]);
+    }
+    if (stream) {
+        // Stop the producer after the first piece. The worker can consume it,
+        // but cannot submit, retire the job or publish its fence yet.
+        nq_job *job = calloc(1, sizeof *job);
+        assert(job);
+        job->receipt = nq_new();
+        job->objects.klen = 16;
+        job->frame = 3;
+        nq_id_assign(job);
+        uint64_t prefix = ctl_e(CTL_CHUNK, one.bytes, one.n) | CTL_LAST;
+        nq_flatten(job, (const uint8_t *)&prefix);
+        nq_stream_state state = {.queue = &a};
+        nq_job *tail = nq_stream_start(&state, job);
+        assert(tail == &state.suffix);
+        sync_t done = {0};
+        nvn_queue_fence(&a, &done);
+        uint64_t start = now_ns();
+        for (;;) {
+            pthread_mutex_lock(&mock_mu);
+            int seen = nmarkers == 81;
+            pthread_mutex_unlock(&mock_mu);
+            if (seen) break;
+            assert(now_ns() - start < 2000000000ull);
+            usleep(100);
+        }
+        assert(!nvn_sync_wait(&done, 0) && atomic_load(&last_fence) == 16);
+        int next = 81;
+        if (stream == 2) {
+            commands signal = {0};
+            event(&signal, OP_SIGNAL_EVENT, &word, 9);
+            uint64_t mid[] = {piece, ctl_e(CTL_CHUNK, signal.bytes, signal.n), piece | CTL_LAST};
+            nq_flatten(tail, (const uint8_t *)mid);
+            nq_stream_middle(&state);
+            assert(state.prefix->signal_count == 1);
+            assert(state.prefix->signals[0].event == &word && state.prefix->signals[0].value == 9);
+            next += 2;
+            for (;;) {
+                pthread_mutex_lock(&mock_mu);
+                int seen = nmarkers == next;
+                pthread_mutex_unlock(&mock_mu);
+                if (seen) break;
+                assert(now_ns() - start < 2000000000ull);
+                usleep(100);
+            }
+            assert(!nvn_sync_wait(&done, 0) && atomic_load(&last_fence) == 16);
+            assert(word == 0);
+        }
+        // Keep the real event cut in the suffix. The last marker must wait.
+        volatile uint32_t gate = 0;
+        commands rest = {0};
+        mark(&rest, 44);
+        event(&rest, OP_WAIT_EVENT, &gate, 1);
+        mark(&rest, 55);
+        uint64_t handle = ctl_e(CTL_CHUNK, rest.bytes, rest.n) | CTL_LAST;
+        nq_flatten(tail, (const uint8_t *)&handle);
+        nq_end(tail);
+        nq_stream_finish(&state);
+        while (atomic_load(&completed) < 17) {
+            assert(now_ns() - start < 2000000000ull);
+            usleep(100);
+        }
+        assert(!nvn_sync_wait(&done, 0));
+        pthread_mutex_lock(&mock_mu);
+        assert(nmarkers == next + 1 && markers[next] == 44);
+        pthread_mutex_unlock(&mock_mu);
+        nvn_event_publish(&gate, 0, 1);
+        finish(&done);
+        retired();
+        assert(nmarkers == next + 2 && markers[next + 1] == 55 && atomic_load(&last_fence) == 18);
+        if (stream == 2) assert(word == 9);
+        assert(!nq_building);
+    }
+    nvn_queue_forget(&a);
+    assert(!registry_pins&&!prog_pins&&!tex_pins);
+    return 0;
+}
+
 int main(void) {
+ if (getenv("TEST_STREAM")) return check_stream();
+ check_copies();check_layout();check_lookahead();check_storage();
  atomic_store(&frame_now,3);
  // Disabled hooks preserve physical ticket representation and release-ordered stores.
  uint32_t word=0;nvn_event_publish(&word,0,4);nvn_event_publish_gpu(&word,1,2,99);assert(word==6);
@@ -221,8 +546,28 @@ class LogicalQueues(unittest.TestCase):
                 "-I"+str(ROOT/"nxnative/dm/gfx/nvn/include"),
                 "-I"+str(ROOT/"nxnative/dm/android/compat/include"),
                 str(c), str(ROOT/"nxnative/dm/gfx/nvn/nvn_capture.c"), "-o", str(exe)], check=True)
-            subprocess.run([str(exe)], check=True, timeout=15,
-                           env=dict(os.environ, ASAN_OPTIONS="detect_leaks=0"))
+            for stream, fast, capture, expected in ((0, 2, False, 0), (1, 2, False, 1),
+                                                     (2, 2, False, 2), (2, 1, False, 0),
+                                                     (2, 2, True, 0), (3, 2, False, 0),
+                                                     (1, 1, False, 0), (1, 2, True, 0)):
+                env = dict(os.environ, ASAN_OPTIONS="detect_leaks=0", DM_NVN_ENQ_FAST=str(fast),
+                           DM_NVN_NQ_STREAM=str(stream), TEST_STREAM=str(expected))
+                env.pop("DM_NVN_CAPTURE", None)
+                if capture:
+                    env["DM_NVN_CAPTURE"] = "1:1:unused"
+                subprocess.run([str(exe)], check=True, timeout=15, env=env)
+            for reuse, span, ahead, expected in (
+                (0, 0, None, 4), (0, 1, 0, 0), (1, 0, 1, 1), (0, 1, 4, 4),
+                (1, 1, 16, 16), (0, 1, 64, 64), (0, 1, 65, 64), (0, 1, -1, 0),
+            ):
+                env = dict(os.environ, ASAN_OPTIONS="detect_leaks=0",
+                           DM_NVN_NQ_REUSE=str(reuse), DM_NVN_NQ_SPAN=str(span),
+                           TEST_EXPECT_PREFETCH=str(expected))
+                if ahead is None:
+                    env.pop("DM_NVN_NQ_PREFETCH", None)
+                else:
+                    env["DM_NVN_NQ_PREFETCH"] = str(ahead)
+                subprocess.run([str(exe)], check=True, timeout=15, env=env)
 
 
     @unittest.skipUnless(shutil.which("cc"), "host C compiler required")

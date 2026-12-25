@@ -20,7 +20,7 @@ extern uint64_t g_tex_frame;    // gfx_vk_tex.c: presents so far (the import cac
 struct zc_reader { AImageReader *rd; ANativeWindow *win; int refs, w, h, max; pthread_mutex_t mu; int64_t full_ns; int full_red; };   // full_ns: since when every image is out (0: not)
 static pthread_mutex_t g_rd_mu = PTHREAD_MUTEX_INITIALIZER;   // readers' reference counts
 
-static int zc_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_MOVIE_ZEROCOPY"); v = !e || atoi(e) != 0; } return v; }
+static int zc_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_MOVIE_ZEROCOPY"); const char *mf = getenv("DM_VK_MOVIE_FILL_CS"); v = e ? atoi(e) != 0 : !(mf && *mf); } return v; }
 // The driver could not take a codec buffer (import_frame): every picture would stay black. Turnip on the Odin 3 (Android 15, no gralloc 0 module) cannot describe the
 // codec's private YUV buffer: vkGetAndroidHardwareBufferPropertiesANDROID gives VK_ERROR_INVALID_EXTERNAL_HANDLE (Welcome Tour's 4K intro, 2026-11-21). The decoders take the
 // CPU path from their next packet (hle_codec_video.c cv_dec_submit: the same hardware decoder, NV12 copied into the pool) and later ones open there (zc_gpu_ok)

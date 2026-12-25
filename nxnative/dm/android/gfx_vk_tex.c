@@ -341,11 +341,16 @@ int nvn_sparse_since(const void *pool, uint64_t a, uint64_t n, uint64_t gen, uin
 static int sparse_tex(const tex_t *t) { return t->pool && nvn_sparse_pool(t->pool); }
 uint64_t g_pkg_n, g_pkg_bytes, g_pkg_ns;   // packaged texture uploads: count, bytes, CPU time (the replay's per-frame line)
 static void pkg_upload_(vkimg_t *im, const tex_t *t, const vkfmt_t *f);
-static uint64_t pkg_hash(const uint8_t *m, size_t n) {   // FNV-1a over 8-byte words
-    uint64_t h = 1469598103934665603ull; size_t i = 0;
-    for (; i + 8 <= n; i += 8) { uint64_t w; memcpy(&w, m + i, 8); h = (h ^ w) * 1099511628211ull; }
-    for (; i < n; i++) h = (h ^ m[i]) * 1099511628211ull;
-    return h;
+// Eight interleaved FNV-1a lanes over 8-byte words, folded at the end. One lane made every word wait for the previous multiply: on the Odin 3 the hash
+// of a packaged texture took 2.6x as long as deswizzling it (1024x1024 RGBA8 with mips: 0.65 ms against 0.25 ms; 8 lanes: 0.105 ms), and Ocarina of Time hashes
+// every idle texture again when a camera turn draws it (about 1,570 textures, 455 MB, entering the world). Only compared with itself (pkg_upload, vk_tex)
+static uint64_t pkg_hash(const uint8_t *m, size_t n) {
+    uint64_t h[8]; for (int k = 0; k < 8; k++) h[k] = 1469598103934665603ull ^ (uint64_t)k; size_t i = 0;
+    for (; i + 64 <= n; i += 64) for (int k = 0; k < 8; k++) { uint64_t w; memcpy(&w, m + i + 8 * k, 8); h[k] = (h[k] ^ w) * 1099511628211ull; }
+    uint64_t r = 0; for (int k = 0; k < 8; k++) r = (r ^ h[k]) * 1099511628211ull;
+    for (; i + 8 <= n; i += 8) { uint64_t w; memcpy(&w, m + i, 8); r = (r ^ w) * 1099511628211ull; }
+    for (; i < n; i++) r = (r ^ m[i]) * 1099511628211ull;
+    return r ^ (uint64_t)n;
 }
 static void pkg_upload(vkimg_t *im, const tex_t *t, const vkfmt_t *f) {
     struct timespec a, b; clock_gettime(CLOCK_MONOTONIC, &a);

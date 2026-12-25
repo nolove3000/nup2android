@@ -60,9 +60,7 @@ static uint64_t g_memo_push=1,g_memo_why[10];
 int g_memo_log=0;
 static uint64_t g_set_epoch=1,g_bind_gen[6],g_ssbo_gen[6],g_ubo_gen[6],g_ubd_gen,g_tex_gen,g_samp_gen,g_num_um,g_num_im;
 static uint32_t g_draw_binst,pool_gen;
-static inline set_memo_t *set_memo_slot(int st, const vkshader_t *s) {
- uint64_t x = (uint64_t)(uintptr_t)s * 0x9E3779B97F4A7C15ull ^ S.bind_sig[st] ^ (uint64_t)g_draw_binst * 0xC2B2AE3D27D4EB4Full;
- x ^= x >> 29; return &g_smt[st][(x * 0xD6E8FEB86659FD93ull >> 40) % MEMO_N]; }
+SLOT
 static inline int xubo_dyn(const vkshader_t *s, int i) { (void)s; (void)i; return 0; }
 static inline void ro_ubo_clamp_range(VkDescriptorBufferInfo *d) { (void)d; }
 #define VKLOG(...) ((void)0)
@@ -157,7 +155,18 @@ int main(void) {
  baseline();g_tex_gen++;assert(!set_memo_get(2,&shader,dofs));
  baseline();g_samp_gen++;assert(!set_memo_get(2,&shader,dofs));
  baseline();pool_gen++;assert(!set_memo_get(2,&shader,dofs));
- baseline();g_draw_binst++;assert(!set_memo_get(2,&shader,dofs));
+ // Instance changes refresh c0 even if no storage binding changed. Other offsets stay put.
+ baseline();g_draw_binst=7;driver_value.offset=12288;
+ assert(set_memo_slot(2,&shader)==m&&set_memo_get(2,&shader,dofs));
+ assert(m->binst==7&&driver_reads==1&&!cb_reads&&dofs[0]==12288&&dofs[1]==256&&dofs[3]==512);
+ assert(set_memo_get(2,&shader,dofs)&&driver_reads==1);
+ g_draw_binst=8;driver_value.buffer=(VkBuffer)(uintptr_t)20;
+ assert(!set_memo_get(2,&shader,dofs)&&m->binst==7);
+ baseline();shader.dyn[1]=0;m->cpos[0]=0xff;m->cd[0].offset=256;
+ g_draw_binst++;driver_value.offset+=4096;
+ assert(!set_memo_get(2,&shader,dofs)&&driver_reads==1);shader.dyn[1]=1;
+ baseline();m->ncb=0;g_draw_binst++;assert(set_memo_get(2,&shader,dofs)&&!driver_reads);
+ baseline();g_buffer_memo=0;g_draw_binst++;assert(!set_memo_get(2,&shader,dofs)&&!driver_reads);
  baseline();g_set_epoch++;assert(!set_memo_get(2,&shader,dofs));
  baseline();g_buffer_memo=0;assert(!set_memo_ok(&shader));g_ssbo_gen[2]++;assert(!set_memo_get(2,&shader,dofs)&&!driver_reads);
  // Unsupported resource dependencies are never admitted, including UBO-derived handles/addresses.
@@ -171,6 +180,7 @@ int main(void) {
 """
         code = code.replace(' for(int which=0;which<8;which++){baseline();switch(which){case0:break;default:break;}}','')
         for name, value in [('DECL','\n'.join(decl)),('MEMO_TYPE',memo_type),('SSBO_CASE',ssbo_case),
+                            ('SLOT',function(source,'static inline set_memo_t *set_memo_slot(')),
                             ('SBUF',function(source,'static void sbuf_desc(')),
                             ('OFFSET',function(source,'static uint32_t storage_dynamic_offset(')),
                             ('BUFFER',function(source,'static int memo_buffer(')),

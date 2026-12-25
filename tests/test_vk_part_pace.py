@@ -22,15 +22,72 @@ class PartPace(unittest.TestCase):
         exe=(ROOT/'nxnative/dm/android/gfx_vk_exec.c').read_text(encoding='utf-8')
         self.assertIn('static int g_pace; static uint64_t g_sub_d0, g_sub_hist[8]; static unsigned g_sub_hn;',exe)
         pace=function(exe,'static uint64_t part_pace(uint64_t floor)')
+        target=function(exe,'static inline uint64_t pass_split_target(void)')
+        due=function(exe,'static inline int pass_split_due(uint64_t cb_draws)')
+        self.assertIn('S.pass_open == 1 && pass_split_due((uint64_t)g_cb_draws) && !S.rast_discard && (!S.daspect || g_psplit_depth)',exe)
+        self.assertIn('pass_split_due((uint64_t)g_cb_draws + 1) && (!S.daspect || g_psplit_depth) && vk_cmd_parts_left() > 0',exe)
         code=r"""
 #include <assert.h>
 #include <stdint.h>
 static struct { uint64_t draws; } g_vkst;
+static int g_split_gs_depth;
+static struct { int daspect; struct { int dt,dw; } ds; const void *sh[3]; } S;
 static int parts_left;
 static int vk_cmd_parts_left(void){return parts_left;}
 static int g_pace; static uint64_t g_sub_d0, g_sub_hist[8]; static unsigned g_sub_hn;
-"""+pace+r"""
+static int g_psplit, g_x_cbdraws;
+static unsigned g_split_budget, g_split_continuations;
+static uint64_t g_pass_draws;
+"""+target+pace+due+r"""
+static void check_budget(void) {
+    g_psplit=1024; g_x_cbdraws=1024; g_pace=0;
+    for (unsigned mode=0;mode<4;mode++) {
+        g_split_budget=mode;
+        for (g_split_continuations=0;g_split_continuations<4;g_split_continuations++) {
+            for (unsigned prev=0;prev<=1536;prev+=127) {
+                for (g_pass_draws=0;g_pass_draws<=2200;g_pass_draws++) {
+                    uint64_t cb=prev+g_pass_draws+1;
+                    int expected=g_pass_draws>=1024;
+                    if ((mode&1) && !g_split_continuations)
+                        expected=g_pass_draws>=512 && prev+g_pass_draws>=1024;
+                    if ((mode&2) && g_split_continuations>=2)
+                        expected=g_pass_draws>=2048;
+                    assert(pass_split_due(cb)==expected);
+                }
+            }
+        }
+    }
+    g_split_budget=3; g_split_continuations=0; g_pass_draws=512;
+    assert(pass_split_due(1025) && !pass_split_due(1024));
+    g_pass_draws=511; assert(!pass_split_due(9000));
+    g_psplit=7; g_pass_draws=3; assert(!pass_split_due(100));
+    g_pass_draws=4; assert(pass_split_due(100));
+    g_psplit=1; g_pass_draws=0; assert(!pass_split_due(100));
+    g_pass_draws=1; assert(pass_split_due(100));
+    g_psplit=0; assert(!pass_split_due(100));
+    g_psplit=-1; assert(!pass_split_due(100));
+    g_psplit=1; g_x_cbdraws=0; assert(!pass_split_due(100));
+    g_psplit=1024; g_x_cbdraws=1024; g_pass_draws=512;
+    g_pace=1; parts_left=3; g_sub_hist[0]=6400;
+    assert(!pass_split_due(1599) && pass_split_due(1600));
+    g_split_continuations=2; g_pass_draws=2048;
+    assert(!pass_split_due(2047) && pass_split_due(2048));
+    g_psplit=INT32_MAX; g_pass_draws=INT32_MAX;
+    assert(!pass_split_due(UINT32_MAX));
+    g_sub_hist[0]=0;
+}
+
 int main(void){
+ check_budget();
+ for (unsigned mask=0;mask<32;mask++) {
+     g_psplit=1024;
+     g_split_gs_depth=mask&1; S.daspect=mask&2; S.ds.dt=mask&4; S.ds.dw=mask&8; S.sh[2]=(mask&16)?&S:0;
+     assert(pass_split_target()==((mask==31)?2048:1024));
+ }
+ g_split_gs_depth=1; S.daspect=S.ds.dt=1; S.ds.dw=1; S.sh[2]=&S;
+ g_psplit=2147483647;
+ assert(pass_split_target()==4294967294ULL);
+ g_split_gs_depth=0;
  (void)g_sub_hn;
  g_pace=0;parts_left=31;g_sub_hist[0]=12000;assert(part_pace(128)==128);           /* off: the fixed threshold */
  g_pace=1;assert(part_pace(128)==12000/32);                                        /* 12,000 draws over 31 parts and the commit's */

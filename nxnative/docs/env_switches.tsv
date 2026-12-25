@@ -400,6 +400,7 @@ DM_UE_TEXTURE_POOL	switch	Megabytes Unreal's texture streaming pool (`r.Streamin
 DM_UPSCALER	player	`metalfx` draws the game's own upscaler shaders (agl's NDSR network, found by the shader map) with MetalFX's spatial scaler; `game` (the default) runs them
 DM_VK_CAPTURE	path	`=<dir>` (Mac) writes every SPIR-V module the game creates to `<dir>/<key>.spv`; the NSP script's Vulkan shader capture stage sets it
 DM_VK_COMPUTE_WARM_MAX	switch	`=<n>` (default 256) the most compute shaders a bundle may have for them to be made ahead (compute_warm and the warm-up); a bundle with more leaves them to the replay
+DM_VK_DEFER_UPSCALER_WARM	switch	`=1` skips speculative background builds for replacement upscalers except recorded native fallbacks. Off by default. Explicit warm-up and forced native dispatch keep the original list. The first unrecorded fallback may compile during play.
 DM_VK_GPL_WARM	switch	`0` no warm-up (no pipeline library part or compute pipeline made ahead into the pipeline cache); `2` again even if `vk_gpl_warm.done` says it was done for this bundle and driver
 DM_VK_LOG	diagnostic	`=1` logs Vulkan object creation in the Vulkan-on-Metal layer
 DM_VK_SPV_REPLACE	path	`=<dir>`: `<dir>/<shader key>.spv` replaces that shader's code, under every variant made from it (a profile's rewritten shaders; start from the code `DM_VK_SPV_DUMP_DIR` writes)

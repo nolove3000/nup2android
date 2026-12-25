@@ -1229,9 +1229,29 @@ static uint64_t pace_snap(uint64_t t) {   // the first vsync at or after t on th
     if (t <= a) return a - (a - t) / r * r;
     return a + (t - a + r - 1) / r * r;
 }
+// DM_VK_PACE=2: on a two-refresh cadence, leave a small amount of room for
+// submit jitter without scheduling a whole extra frame. Keep the fractional
+// remainder in ideal. At 60 fps on a panel with an 8.215 ms refresh, adding
+// two ticks to each *rounded* target would drift by one tick every 35 frames.
+// A short late submit can still catch the next slot. Rebase on a stall, on
+// a burst of early submissions, or when a new swapchain has no target yet.
+static uint64_t pace_pair(uint64_t now, uint64_t period) {
+    uint64_t r = g_refresh_ns;
+    if (vs_k(period, r) != 2) { g_pace_target = 0; return 0; }
+    uint64_t ideal = g_pace_ideal + period;
+    if (!g_pace_target || ideal < now + r || ideal > now + 3 * r) {
+        if (g_pace_target) g_pace_resync++;
+        ideal = now + 5 * r / 2;
+    }
+    g_pace_ideal = ideal;
+    g_pace_target = pace_snap(ideal - r / 2);
+    return g_pace_target - r / 2;
+}
 static uint64_t pace_desired(double period) {   // the frame's desired present time (0 = none)
     if (!V.has_dtiming || !g_swap) return 0;
-    if (g_pace_n % 30 == 0) { const char *e = getenv("DM_VK_PACE"); g_pace_on = !(e && !atoi(e)); }
+    if (g_pace_n % 30 == 0) { const char *e = getenv("DM_VK_PACE"); int mode = e ? atoi(e) : 1;
+        int next = mode == 2 ? 2 : !!mode;
+        if (next != g_pace_on) { g_pace_on = next; g_pace_target = 0; VKLOG("[perf] display timing: pacing mode %d", next); } }
     if (!g_refresh_ns || g_pace_n % 120 == 0) {
         VkRefreshCycleDurationGOOGLE rc; uint64_t was = g_refresh_ns;
         if (vkGetRefreshCycleDurationGOOGLE(V.dev, g_swap, &rc) == VK_SUCCESS && rc.refreshDuration > 1000000) g_refresh_ns = rc.refreshDuration;
@@ -1253,6 +1273,7 @@ static uint64_t pace_desired(double period) {   // the frame's desired present t
     if (g_pace_n % 600 == 0) VKLOG("[perf] display timing: %llu frames, %llu resyncs, %llu shown a vsync or more after their time (cumulative)%s",
                                    (unsigned long long)g_pace_n, (unsigned long long)g_pace_resync, (unsigned long long)g_pace_slip, g_pace_on ? "" : "; off (DM_VK_PACE=0)");
     if (!g_pace_on || !g_refresh_ns || !g_pace_anchor || period <= 0) { g_pace_target = 0; return 0; }
+    if (g_pace_on == 2) return pace_pair(mono_ns(), (uint64_t)(period * 1e9));
     // The earliest vsync this frame can make: its GPU work (submitted just before), the blit, then the latch a vsync before it is shown. When the cadence's next vsync is
     // earlier, the cadence restarts half a vsync further out than that, so the next frames have room for the jitter: restarting at the earliest itself made 31 long frames
     // in 4,200 (5 shown late), and going on until the target was under a vsync away made 54 in 3,600 go out late
@@ -1286,7 +1307,7 @@ static void present_window(vkimg_t *im, const int crop[4], double period, uint64
     if (g_rot.sview[k]) { vkDestroyImageView(V.dev, g_rot.sview[k], NULL); g_rot.sview[k] = VK_NULL_HANDLE; }
     vkResetFences(V.dev, 1, &g_pfence[k]);
     int turned = g_pre != VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
-    static int rot_direct_env = -1; if (rot_direct_env < 0) { const char *e = getenv("DM_VK_ROT_DIRECT"); rot_direct_env = e && *e == '1'; }   // DM_VK_ROT_DIRECT=1 (start-up, default off until gated): the window image sampled straight into the pre-rotated swapchain image, overlays in the same pass
+    const int rot_direct_env = 1;   // DM_VK_ROT_DIRECT=1 (start-up, default off until gated): the window image sampled straight into the pre-rotated swapchain image, overlays in the same pass
     int direct = turned && rot_direct_env && (!im || ((im->usage & VK_IMAGE_USAGE_SAMPLED_BIT) && im->vtype == VK_IMAGE_VIEW_TYPE_2D && im->aspect == VK_IMAGE_ASPECT_COLOR_BIT && im->samples == 1));
     if (direct && im) {
         VkImageViewCreateInfo vi = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, NULL, 0, im->img, VK_IMAGE_VIEW_TYPE_2D, im->fmt, {0}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
@@ -1347,15 +1368,18 @@ static void present_window(vkimg_t *im, const int crop[4], double period, uint64
         VkImage tgt = turned ? g_rot.img : g_simg[idx]; VkImageView tview = turned ? g_rot.view : g_sview[idx];
         barrier(cb, tgt, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         VkClearColorValue black = {{0, 0, 0, 1}}; VkImageSubresourceRange rg = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        vkCmdClearColorImage(cb, tgt, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &rg);
         if (im) {
             int cx = crop ? crop[0] : 0, cy = crop ? crop[1] : 0, cw = crop && crop[2] ? crop[2] : (int)im->w, ch = crop && crop[3] ? crop[3] : (int)im->h;
             double s = fmin((double)g_sext.width / cw, (double)g_sext.height / ch); int dw = (int)(cw * s), dh = (int)(ch * s), dx = ((int)g_sext.width - dw) / 2, dy = ((int)g_sext.height - dh) / 2;
+            if (dx > 0 || dy > 0 || dw < (int)g_sext.width || dh < (int)g_sext.height)
+                vkCmdClearColorImage(cb, tgt, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &rg);
             vk_pic_set((float)dx / g_sext.width, (float)dy / g_sext.height, (float)dw / g_sext.width, (float)dh / g_sext.height);
             VkImageBlit b = {{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{cx, cy, 0}, {cx + cw, cy + ch, 1}}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{dx, dy, 0}, {dx + dw, dy + dh, 1}}};
             if (vk_window_bottom_up()) { b.srcOffsets[0].y = cy + ch; b.srcOffsets[1].y = cy; }   // lower-left origin: the window image is stored bottom-up (gfx_vk_exec.c)
             if (im->layout == VK_IMAGE_LAYOUT_UNDEFINED) { barrier(cb, im->img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL); im->layout = VK_IMAGE_LAYOUT_GENERAL; }   // an imported frame buffer, first shown (gl_android.c)
             vkCmdBlitImage(cb, im->img, VK_IMAGE_LAYOUT_GENERAL, tgt, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b, VK_FILTER_LINEAR);
+        } else {
+            vkCmdClearColorImage(cb, tgt, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &rg);
         }
         VkImageLayout lay = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
         if ((ovm || menu >= 0 || fps || skp >= 0) && overlay_ready(cb, k, menu) && (V.has_dynrender || ov_fb(idx))) {   // without dynamic rendering, only with the image's framebuffer
@@ -1557,7 +1581,7 @@ uint64_t mtl_present(const tex_t *t, double period, const int crop[4]) {
         { extern uint64_t g_order_kept, g_order_ended; static uint64_t pk, pn;   // gfx_vk_exec.c g_order_keep
           if (g_order_kept + g_order_ended > pk + pn) VKLOG("order-only barriers per frame (last 600): %.1f kept inside their pass, %.1f ended it", (g_order_kept - pk) / 600.0, (g_order_ended - pn) / 600.0);
           pk = g_order_kept; pn = g_order_ended; }
-        void vk_pass_report(void); vk_pass_report();
+        void vk_pass_report(uint64_t presents); vk_pass_report(n);
         pe = g_vkst.ns_exec; pd = g_vkst.ns_desc; pp = g_vkst.ns_pipe; ps = g_ns_submit; pb = g_ubd_bytes; pdr = g_vkst.draws; pg = g_gpu_ns; pkn = g_pkg_n; pkb = g_pkg_bytes; pkt = g_pkg_ns; psb = g_ns_set_build; psh = g_ns_set_hash; psn = g_ns_set_new; psm = g_set_memo;
     }
     if (!im) { no_img++; present_perf_end(period); return present_enqueue(NULL, NULL, n, period); }

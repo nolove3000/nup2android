@@ -97,12 +97,13 @@ static void call_checked(int st,int bank,int dyn,VkBuffer *b,VkDeviceSize *o){
 static void fresh_case(int st,int bank,int dyn){
  memset(g_drvc,0,sizeof g_drvc);
  VkBuffer a,b;VkDeviceSize x,y;int before=allocations,segments=segment_calls;
- int is_compact=g_drv_compact&&!bank&&st>=0&&st<3;
- call_checked(st,bank,dyn,&a,&x);assert(allocations==before+1&&segment_calls==segments+(is_compact?0:1));
- uint64_t h=is_compact?graphics_key(st):legacy_key(st,bank,dyn);
+ int is_compact=g_drv_compact&&!bank&&st>=0&&st<6;
+ int first_segments=is_compact&&st<3?0:1;
+ call_checked(st,bank,dyn,&a,&x);assert(allocations==before+1&&segment_calls==segments+first_segments);
+ drv_ckey ck;uint64_t h=is_compact?(st==5?drv_compute_key(&ck):graphics_key(st)):legacy_key(st,bank,dyn);
  assert(g_drvc[h%DRVC].h==h&&g_drvc[h%DRVC].epoch==g_set_epoch);
  call_checked(st,bank,dyn,&b,&y);assert(a==b&&x==y&&allocations==before+1);
- assert(segment_calls==segments+(is_compact?0:2));
+ assert(segment_calls==segments+(is_compact?first_segments:2));
 }
 int main(void){
  V.props.limits.minUniformBufferOffsetAlignment=256;
@@ -137,23 +138,54 @@ int main(void){
   S.tex[st][0]++;S.img[st][0]++;S.samp[st][0]++;S.push[0][17]++;g_dispatch[0]++;
   assert(graphics_key(st)==previous);n=allocations;call_checked(st,0,0,&b,&o);assert(allocations==n);
  }
+ // Distinct hashes sharing a home slot must keep both immutable driver segments.
+ memset(g_drvc,0,sizeof g_drvc);
+ g_draw_binst=0;uint64_t home=graphics_key(0);
+ VkBuffer orig,next;VkDeviceSize orig_off,next_off;
+ call_checked(0,0,0,&orig,&orig_off);
+ for(g_draw_binst=1;g_draw_binst<100000;g_draw_binst++){
+  uint64_t h=graphics_key(0);if(h!=home&&h%DRVC==home%DRVC)break;
+ }
+ assert(g_draw_binst<100000);
+ call_checked(0,0,0,&next,&next_off);assert(orig!=next||orig_off!=next_off);
+ int count=allocations;uint32_t other=g_draw_binst;
+ g_draw_binst=0;call_checked(0,0,0,&next,&next_off);
+ assert(allocations==count&&orig==next&&orig_off==next_off);
+ g_draw_binst=other;call_checked(0,0,0,&next,&next_off);assert(allocations==count);
  // Epoch and no-cache guard must never return a prior submission's or disabled entry.
  VkBuffer a,b;VkDeviceSize x,y;int before;
  call_checked(2,0,0,&a,&x);before=allocations;g_set_epoch++;call_checked(2,0,0,&b,&y);assert(allocations==before+1&&x!=y);
  g_x_nodrvc=1;before=allocations;call_checked(2,0,0,&a,&x);call_checked(2,0,0,&b,&y);assert(allocations==before+2&&x!=y);g_x_nodrvc=0;
  // Switching A/B changes only cache representation, never constructed bytes.
- g_drv_compact=0;for(int st=0;st<3;st++)fresh_case(st,0,0);
+ g_drv_compact=0;for(int st=0;st<6;st++)fresh_case(st,0,0);
  g_drv_compact=1;call_checked(2,0,0,&a,&x);g_drv_compact=0;call_checked(2,0,0,&b,&y);
  assert(!memcmp(bytes(a,x)+DMSH_C0_SSBO_GS,bytes(b,y)+DMSH_C0_SSBO_GS,256)&&!memcmp(bytes(a,x)+0x610,bytes(b,y)+0x610,4)&&!memcmp(bytes(a,x)+0x644,bytes(b,y)+0x644,4));
  g_drv_compact=1;
- // Compute c0 remains the full-byte path, including dispatch, compute UBOs and NVN2 header.
+ // The compact compute key must cover the dispatch, both address tables and NVN2 layout.
+ g_dispatch[0]=123;ounce=0;fresh_case(5,0,0);before=allocations;ounce=1;
+ call_checked(5,0,0,&a,&x);assert(allocations==before+1);
+ for(int r=0;r<16;r++){
+  before=allocations;S.ssbo[5][r].addr++;call_checked(5,0,0,&a,&x);
+  S.ssbo[5][r].size++;call_checked(5,0,0,&a,&x);
+  S.ubo[5][r].addr++;call_checked(5,0,0,&a,&x);
+  S.ubo[5][r].size++;call_checked(5,0,0,&a,&x);
+  assert(allocations==before+4);
+  S.ubo[5][r].size+=UINT64_C(1)<<32;g_draw_binst++;
+  call_checked(5,0,0,&a,&x);assert(allocations==before+4);
+ }
  for(ounce=0;ounce<2;ounce++){
   fresh_case(5,0,0);uint64_t old=legacy_key(5,0,0);g_dispatch[2]++;
   assert(legacy_key(5,0,0)!=old);before=allocations;call_checked(5,0,0,&a,&x);assert(allocations==before+1);
   old=legacy_key(5,0,0);S.ubo[5][15].addr++;assert(legacy_key(5,0,0)!=old);
   before=allocations;call_checked(5,0,0,&a,&x);assert(allocations==before+1);
  }
- for(int st=3;st<=4;st++)fresh_case(st,0,0);
+ for(int st=3;st<=4;st++){
+  fresh_case(st,0,0);before=allocations;
+  S.ssbo[st][15].size++;call_checked(st,0,0,&a,&x);
+  g_draw_binst++;call_checked(st,0,0,&a,&x);assert(allocations==before+2);
+ }
+ memcpy(S.ssbo[4],S.ssbo[3],sizeof S.ssbo[4]);
+ assert(graphics_key(3)!=graphics_key(4));
  // Texture-table banks preserve both full handles and dynamic-slot forms; bank24 follows the correct push bank.
  for(int st=0;st<6;st++){fresh_case(st,2,0);fresh_case(st,2,1);fresh_case(st,24,0);}
  fresh_case(2,2,0);uint64_t old=legacy_key(2,2,0);c2_salt=UINT64_C(0x987654321);
@@ -171,7 +203,7 @@ int main(void){
                 "static void drv_segment(", "static void actual_drv_segment(", 1),
             "FNV": function(source, "static inline uint64_t fnv("),
             "CACHE": next(x for x in source.splitlines() if "g_drvc[DRVC];" in x),
-            # drv_gkey, g_drvk (the compact entries' key fields) and drv_graphics_key
+            # Compute and graphics c0 key helpers
             "KEY": source[source.index("_Static_assert(DMSH_C0_SSBO_MS"):source.index("\n}\n", source.index("static uint64_t drv_graphics_key(")) + 3],
             "SHARED": function(source, "static void drv_shared("),
         }

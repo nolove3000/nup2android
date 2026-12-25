@@ -24,8 +24,6 @@ env	DM_ADAPTIVE_FPS=0
 # frame time p50 23.5 → 22.3 ms (42 → 45 fps); the walking view (1,960 draws) holds 60 fps either way, with NVN submit+present at 7-8 ms of the frame. The map stays under 60: the game
 # waits for each frame's GPU work before the next ([timeline]: game 11 ms, queue 3, GPU tail 8), and the GPU alone is busy 16.8 ms there
 env	DM_NVN_ASYNC=1
-env	DM_NVN_LOGICAL_QUEUES=auto
-env	DM_VK_EVENT_GATE=1
 
 # The Joy-Con 2 mouse (hle_hid.c): the mouse exhibits ("This exhibit requires mouse controls") read player 1's right Joy-Con 2 as one; the right stick and the touchscreen move it, R clicks
 env	DM_MOUSE=1
@@ -37,37 +35,9 @@ env	DM_FRAME_CAP_MODE=pace
 
 env	DM_VK_MT_REPLAY=2
 env	DM_VK_XUBO=1
-env	DM_VK_CS_NARROW_BAR=3
-env	DM_VK_BAR_NARROW=5
-env	DM_VK_BAR_OPT=3
 env	TU_X_UBO_STATE=0
-env	DM_VK_NATIVE_REC=0
 
 # Bundled Mesa Turnip A830 (OOT-fix19) zero-cut compiler optimizations (harmlessly ignored on non-Turnip drivers)
-env	DM_VK_PCACHE_SAVE_RSS_MB=9000
 env	TU_DEBUG=hiprio,nocb
-env	IR3_X_HALFSPILL=2
-env	IR3_X_NO_TXS_PREAMBLE=1
-env	IR3_X_NOVEC_CS=1
-env	IR3_X_NOVEC_FS=1
-env	IR3_X_SINK_ALL=2
-env	IR3_X_FAST_NAN=1
-env	IR3_X_SSBO_FOLD=1
-env	IR3_X_MUL_OFFSET=1
-env	IR3_X_LOWBIT_ADD=2
-env	IR3_X_CAS_LICM=2
-env	IR3_X_SHFL_LDS=1
-env	IR3_X_MATERIAL_VECTORIZE=1
-env	IR3_X_DIVLOD_DEDUP=2
-env	IR3_X_CUBEMAP_FUSE=1
-env	IR3_X_3D_LOD0=1
-env	IR3_X_UBO_ALIGN=2
-env	IR3_X_SUBWARP_REDUCE=1
-env	IR3_X_UBO_COALESCE=1
-env	IR3_X_SUBWARP_SHFL=1
-env	IR3_X_FTZ_ELIDE=1
 env	IR3_X_WAVE_OPT=2
-env	IR3_X_UBO_CONST_KEEP=1
-env	IR3_X_PRIVATE_LDS=1
 env	IR3_X_SQRT_FROM_RSQ=1
-env	IR3_X_BYTE_REPACK=1

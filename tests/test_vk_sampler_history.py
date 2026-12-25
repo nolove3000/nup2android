@@ -36,6 +36,7 @@ class SamplerHistory(unittest.TestCase):
             "BYID":function(source,"VkSampler vk_samp_by_id(int sid) {"),
             "NEAREST":function(source,"VkSampler vk_samp_by_id_nearest(int sid) {"),
             "FASTCACHE":function(exe_source,"static VkSampler samp_cached(int sid) {"),
+            "SNAPSHOT":function(exe_source,"static VkSampler samp_snapshot_cached("),
             "DYNAMIC":function(exe_source,"static VkSampler samp_dynamic_slot(int st, int slot, int dynslots) {"),
             "DESCRIBE":function(source,"void vk_samp_describe_at(int sid, uint64_t seq, char *out, size_t n) {"),
             "SAMPLER":function(source,"VkSampler vk_samp_at(int sid, uint64_t seq, int nearest) {"),
@@ -57,7 +58,7 @@ PAR
 static pthread_mutex_t g_rmu=PTHREAD_MUTEX_INITIALIZER;
 static int logical,g_sid_max,g_vk_samp_log;
 static int g_registry_logical;   // the registry's own logical mode (gfx_vk_tex.c registry_start): off, logical queues stand for it
-static uint64_t g_samp_gen=1;
+static uint64_t g_samp_gen=1,g_set_epoch=1;
 static int nvn_logical_queues_on(void){return logical;}
 static uint64_t mock_job,mock_seq;
 uint64_t nvn_replaying_job(void){return mock_job;}
@@ -80,6 +81,13 @@ SAMPLER
 BYID
 NEAREST
 FASTCACHE
+static unsigned lookups;
+static VkSampler counted_at(int sid,uint64_t seq,int nearest){
+ lookups++;return vk_samp_at(sid,seq,nearest);
+}
+#define vk_samp_at counted_at
+SNAPSHOT
+#undef vk_samp_at
 static int g_samp_snap=1;
 static struct {uint64_t samp[6][128],tex[6][256],samp_sseq[6][128],tex_sseq[6][256];} S;
 DYNAMIC
@@ -95,7 +103,12 @@ int main(void){
  logical=0;mtl_reg_samp(1,&p);uint64_t first=mtl_samp_seq();
  for(int i=1;i<9;i++){p.lod_min=p.lod_max=(float)i;mtl_reg_samp(1,&p);}
  assert(!g_shistory&&samp_at(1,first)->lod_min==8&&samp_at(1,mtl_samp_seq()-1)->lod_min==7);
- clear();logical=1;
+ // Rolling legacy history invalidates the same (ID, cutoff) within a submission.
+ VkSampler rolled=samp_snapshot_cached(1,first,0);assert(rolled&&lookups==1);
+ assert(samp_snapshot_cached(1,first,0)==rolled&&lookups==1);
+ p.lod_min=p.lod_max=9;mtl_reg_samp(1,&p);
+ assert(samp_snapshot_cached(1,first,0)!=rolled&&lookups==2);
+ clear();logical=1;g_set_epoch++;
  // A recording's global sequence may precede this ID's first registration.
  mtl_reg_samp(2,&p);uint64_t before=mtl_samp_seq();p.lod_min=p.lod_max=0;mtl_reg_samp(1,&p);
  uint64_t seq[2048];seq[0]=mtl_samp_seq();uint64_t saved_queue_seq=seq[0];
@@ -128,6 +141,12 @@ int main(void){
  assert(native_params[1].minf==2&&!native_params[1].magf&&native_params[1].aniso==1&&!native_params[1].reduction);
  assert(samp_at(1,saved_queue_seq)->minf==5&&samp_at(1,saved_queue_seq)->aniso==4);
  assert(!vk_samp_at(1,before,0));
+ lookups=0;
+ assert(!samp_snapshot_cached(1,before,0)&&!samp_snapshot_cached(1,before,0)&&lookups==2);
+ assert(samp_snapshot_cached(1,saved_queue_seq,0)==old);
+ assert(samp_snapshot_cached(1,saved_queue_seq,1)==nearest&&lookups==4);
+ assert(samp_snapshot_cached(1,saved_queue_seq,0)==old&&lookups==4);
+ g_set_epoch++;assert(samp_snapshot_cached(1,saved_queue_seq,0)==old&&lookups==5);
  // Pool-table/implicit lookups use an immutable enqueue cutoff, including captured0.
  VkSampler latest=vk_samp_by_id(1);assert(latest&&latest!=old&&g_samp[1]==latest);
  uint64_t same_generation=g_samp_gen;
@@ -136,6 +155,8 @@ int main(void){
  assert(vk_samp_by_id_nearest(1)==nearest);
  mock_job=102;mock_seq=seq[1000];
  VkSampler middle=samp_cached(1);assert(middle&&middle!=old&&native_params[(uintptr_t)middle-1].lod_min==1000);
+ assert(samp_snapshot_cached(1,seq[1000],0)==middle);
+ assert(samp_snapshot_cached(1,saved_queue_seq,0)==old);
  assert(g_samp_gen==same_generation); // job identity, not global generation, invalidates fast cache
  assert(vk_samp_at(1,saved_queue_seq,0)==old); // an explicit recorded bind overrides the newer job epoch
  S.samp[1][3]=1ull<<20;S.samp_sseq[1][3]=saved_queue_seq;

@@ -21,7 +21,7 @@ def fixture(source):
     defs = header[header.index("enum { RK_SUPPORT"):header.index("_Static_assert(sizeof(dmsv_bind)")]
     start = source.index("static struct { uint64_t h, epoch, tex, samp;")
     cache = source[start:source.index("// ---------------- the pool tables' ring", start)]
-    cache += "\nstatic VkDescriptorSet tbl_ring(int st,unsigned mask){(void)st;(void)mask;return VK_NULL_HANDLE;}\n"
+    cache += "\nstatic VkDescriptorSet tbl_ring(int st,unsigned mask){(void)st;(void)mask;if(exhausted)g_ring_none++;return VK_NULL_HANDLE;}\n"
     cache += "static void pool_prefetch(void){}\n"   # (prepare_draw's once-a-present prefetch of pool images: DM_VK_POOL_PREFETCH, off here)
     kinds = function(source, "static unsigned tbl_kinds(") if "static unsigned tbl_kinds(" in source else ""
     draw = function(source, "static int prepare_draw(")
@@ -65,7 +65,12 @@ static struct { struct { int valid; VkDescriptorSet set; } slot; } g_tbl_overflo
 static uint64_t g_fstorage_verify_hash[3], g_prof2_ns[16], g_table_canonical;
 static set_memo_t *g_smcur[3], *g_smown[3], *g_smsaved[3];
 static stimg_t g_stimg[3][32];
-static int tbl_overflow_identity_get(tbl_overflow_identity *id) { (void)id; return 0; }
+static int exhausted, patch_calls, patch_ok;
+static int tbl_overflow_identity_get(tbl_overflow_identity *id) { id->ring.job=1; return exhausted; }
+static int tbl_patch_fresh(int st, unsigned mask, VkDescriptorSet set, const tbl_overflow_identity *before) {
+ assert(exhausted&&st==0&&mask==17&&set&&before->ring.job==1);
+ patch_calls++;return patch_ok;
+}
 static int tbl_overflow_reuse_reason(VkDescriptorSet set, unsigned kinds, const tbl_overflow_identity *now) { (void)set; (void)kinds; (void)now; return TFR_NO; }
 static void tbl_overflow_save(VkDescriptorSet set, unsigned kinds, const tbl_overflow_identity *before, uint64_t logpos) { (void)set; (void)kinds; (void)before; (void)logpos; }
 static uint64_t vk_reglog_visible_end(uint64_t before) { (void)before; return 0; }
@@ -158,6 +163,20 @@ SELECTION
 static VkImageView view(VkDescriptorSet s,int binding,int element){return captured[(uintptr_t)s][binding][element].imageView;}
 int main(int argc,char **argv){
  assert(argc==2);int mode=atoi(argv[1]);unsetenv("DM_VK_POOL_PERSIST");unsetenv("DM_VK_DPX_REUSE");
+ if(mode==15){
+  // Exhaustion may recur for every draw. Patching must follow the submission
+  // cache, and a donor miss must use that same set for the complete fill.
+  exhausted=1;
+  VkDescriptorSet a=tbl_set(0,NULL,17);
+  assert(allocs==1&&patch_calls==1&&view(a,3,1)==H(VkImageView,10001));
+  for(int i=0;i<100;i++)assert(tbl_set(0,NULL,17)==a);
+  assert(allocs==1&&patch_calls==1&&g_tbl_hits==100);
+  g_tex_gen++;patch_ok=1;VkDescriptorSet b=tbl_set(0,NULL,17);
+  assert(a!=b&&allocs==2&&patch_calls==2&&!writes[(uintptr_t)b]);
+  for(int i=0;i<100;i++)assert(tbl_set(0,NULL,17)==b);
+  assert(allocs==2&&patch_calls==2&&g_tbl_hits==200);
+  return 0;
+ }
  if(mode==14){
   // DM_VK_POOL_MARK: an ID no shader has read gets no first use (the dummy); one with an image keeps it, uncounted as drawn; its first read makes a new set
   pool_ok=1;mark_cold=2;VkDescriptorSet a=tbl_set(0,NULL,17);
@@ -356,8 +375,9 @@ static void vk_image_memory_soft(int on){(void)on;}
 static int vk_image_memory_soft_failed(void){return 0;}
 static int vk_rt_predict(const tex_t *t,const view_t *vw,VkFormat *fmt,uint32_t *samples,VkImageAspectFlags *aspect,vkimg_t **img_out){(void)t;(void)vw;(void)fmt;(void)samples;(void)aspect;if(img_out)*img_out=NULL;return 0;}
 static uint32_t vk_tex_storage_h32(const tex_t *t){(void)t;return 0;}
-uint64_t vk_fulog_seq(void){return 0;}
-int vk_fulog_take(uint64_t from,uint64_t to,uint32_t *out,int max){(void)from;(void)to;(void)out;(void)max;return 0;}
+static uint64_t seq;
+uint64_t vk_fulog_seq(void){return seq;}
+int vk_fulog_take(uint64_t from,uint64_t to,uint32_t *out,int max){if(to-from>(uint64_t)max)return -1;for(uint64_t i=from;i<to;i++)out[i-from]=42;return (int)(to-from);}
 int mtl_wait(uint64_t fence,uint64_t timeout_ns){(void)fence;(void)timeout_ns;return 0;}
 
 static unsigned g_pdum_kinds,g_pdum_f[16];
@@ -366,7 +386,9 @@ static uint64_t g_ring_full,g_ring_patch,g_ring_ids,g_ring_hits,g_ring_none,g_ri
 static uint64_t g_ring_why[6],g_ring_full_ns,g_ring_patch_ns,g_ring_chunks,g_ring_chunk_ns;
 static int g_ring_chunk=1;
 static uint64_t g_tbl_overflow_saved,g_tbl_overflow_hits,g_tbl_overflow_changed;
-static uint64_t job=1,last_fence=10,done=10,clock_,set_fence[7];
+enum { MAX_OWNED = 128 };
+static int owned,fail_growth,fail_metadata;
+static uint64_t job=1,last_fence=10,done=10,clock_,set_fence[MAX_OWNED+1];
 uint64_t nvn_replaying_job(void){return job;}
 static uint64_t tick(void){return ++clock_;}
 static uint64_t mtl_last_fence(void){return last_fence;}
@@ -377,7 +399,11 @@ static int vk_pool_samp_n(void){return 4;}
 unsigned vk_pool_kinds(void){return 1;}
 static VkDescriptorSetLayout vk_tbl_dsl(void){return H(VkDescriptorSetLayout,1);}
 int vk_alloc_sets_owned(VkDescriptorSetLayout l,int n,VkDescriptorSet *sets){
- (void)l;assert(n==6);for(int i=0;i<n;i++)sets[i]=H(VkDescriptorSet,i+1);return 1;
+ assert(l==vk_tbl_dsl()&&n==(owned?1:6));
+ if(owned&&fail_growth)return 0;
+ assert(owned+n<=MAX_OWNED);
+ for(int i=0;i<n;i++)sets[i]=H(VkDescriptorSet,++owned);
+ return 1;
 }
 uint64_t vk_reglog_visible_end(uint64_t before){(void)before;return 5;}
 uint64_t vk_reglog_head(void){return 5;}
@@ -432,12 +458,22 @@ static void tex_desc_for(int st,const dmsv_bind*b,uint64_t h,VkDescriptorImageIn
  (void)st;(void)b;(void)x;uint64_t t,s;assert(vk_registry_snapshot(&t,&s));
  *d=(VkDescriptorImageInfo){0,H(VkImageView,10000+t*100+(h&0xfffff)),VK_IMAGE_LAYOUT_GENERAL};
 }
-static VkDescriptorImageInfo captured[7][8][4];
+static VkDescriptorImageInfo captured[MAX_OWNED+1][8][4];
+static int transient;
+static VkDescriptorSet vk_alloc_set(VkDescriptorSetLayout l){
+ assert(l==vk_tbl_dsl()&&transient<2);return H(VkDescriptorSet,7+transient++);
+}
 static unsigned updates,sampler_updates,image_updates;
 static void mock_update(VkDevice dev,uint32_t n,const VkWriteDescriptorSet*w,uint32_t nc,const VkCopyDescriptorSet*c){
- (void)dev;(void)nc;(void)c;updates++;
+ (void)dev;updates++;
+ for(unsigned i=0;i<nc;i++){
+  uintptr_t src=(uintptr_t)c[i].srcSet,dst=(uintptr_t)c[i].dstSet;
+  assert(src&&src<=(uintptr_t)owned&&dst&&dst<=(uintptr_t)(owned+transient)&&src!=dst&&set_fence[dst]<=done);
+  assert(c[i].srcBinding==c[i].dstBinding&&c[i].dstBinding<8&&c[i].descriptorCount<=4);
+  memcpy(captured[dst][c[i].dstBinding],captured[src][c[i].srcBinding],c[i].descriptorCount*sizeof(VkDescriptorImageInfo));
+ }
  for(unsigned i=0;i<n;i++){
-  uintptr_t id=(uintptr_t)w[i].dstSet;assert(id>0&&id<=6);
+  uintptr_t id=(uintptr_t)w[i].dstSet;assert(id>0&&id<=(uintptr_t)(owned+transient));
   assert(set_fence[id]<=done); // Never mutate a pending or recording draw's set.
   assert(w[i].dstBinding<8&&w[i].dstArrayElement+w[i].descriptorCount<=4);
   memcpy(&captured[id][w[i].dstBinding][w[i].dstArrayElement],w[i].pImageInfo,w[i].descriptorCount*sizeof(VkDescriptorImageInfo));
@@ -446,14 +482,90 @@ static void mock_update(VkDevice dev,uint32_t n,const VkWriteDescriptorSet*w,uin
 }
 #define vkUpdateDescriptorSets mock_update
 void vk_dq_update_unbound(VkDevice d,uint32_t nw,const VkWriteDescriptorSet *w,uint32_t nc,const VkCopyDescriptorSet *c){vkUpdateDescriptorSets(d,nw,w,nc,c);}
+static void *slot_malloc(size_t bytes){return fail_metadata?NULL:malloc(bytes);}
+#define malloc slot_malloc
 RING
+#undef malloc
 static VkDescriptorSet take(void){VkDescriptorSet s=tbl_ring(0,17);if(s)set_fence[(uintptr_t)s]=last_fence+1;return s;}
 static uintptr_t sampler(VkDescriptorSet s){return(uintptr_t)captured[(uintptr_t)s][7][1].sampler;}
 static uintptr_t img(VkDescriptorSet s){return(uintptr_t)captured[(uintptr_t)s][3][1].imageView;}
 static void next(uint64_t nextjob){done=++last_fence;job=nextjob;}
 int main(int argc,char **argv){ setenv("DM_VK_RING_MAX","6",1);
  assert(argc==2);int mode=atoi(argv[1]);
- if(mode==0){
+ if(mode==38){
+  unsetenv("DM_VK_RING_MAX");
+  for(int i=0;i<12;i++){g_samp_gen++;assert(take());}
+  assert(g_ring_n==12&&owned==12);
+  fail_metadata=1;g_samp_gen++;assert(!take()&&owned==12&&g_ring_n==12);
+  fail_metadata=0;assert((uintptr_t)take()==13&&owned==13);
+  for(int i=0;i<12;i++)assert(img(g_ring[i].set)==10101);
+ }else if(mode>=35){
+  setenv("DM_VK_RING_PENDING","1",1);
+  ring_pool_ok=0;
+  VkDescriptorSet a=take();ring_slot *r=&g_ring[0];
+  assert(a&&r->npend==3);
+  int id=r->pend[--r->npend];r->pb[id]=0;
+  ring_cpend(r,id,mode==35?42:298);
+  seq=mode==37?129:1;g_tex_gen_why[1]++;
+  VkDescriptorSet b=take();assert(b);
+  if(mode==36)assert(b==a&&r->fupos==seq&&r->ncp==1);
+  else assert(b!=a&&r->fupos==0);
+ }else if(mode>=32){
+  if(mode==32)unsetenv("DM_VK_RING_MAX");
+  else setenv("DM_VK_RING_MAX",mode==33?"0":"100",1);
+  for(int i=0;i<100;i++){
+   g_samp_gen++; VkDescriptorSet a=take();
+   assert((uintptr_t)a==(uintptr_t)i+1&&take()==a);
+   assert(owned==(i<6?6:i+1)&&g_ring_n==owned&&g_ring_cap>=owned);
+  }
+  fail_growth=1;g_samp_gen++;assert(!take()&&g_ring_n==100&&g_ring_none==1);
+  for(int i=0;i<100;i++){
+   VkDescriptorSet a=g_ring[i].set;
+   assert((uintptr_t)a==(uintptr_t)i+1&&img(a)==10101&&sampler(a)==1002);
+  }
+  fail_growth=0;
+  if(mode==34)assert(!take()&&owned==100);
+  else assert((uintptr_t)take()==101&&owned==101);
+  int peak=owned;next(2);VkDescriptorSet b=take();
+  assert(b&&sampler(b)==2002&&owned==peak);
+ }else if(mode>=23){
+  if(mode!=24)setenv("DM_VK_RING_PENDING","1",1);
+  ring_pool_ok=0;
+  VkDescriptorSet a=take(); assert(a&&img(a)==999&&g_ring[0].npend==3);
+  unsigned u=updates;
+  g_tex_gen_why[1]++;
+  if(mode==23){
+   assert(take()==a&&updates==u&&g_ring[0].npend==3);
+   ring_pool_ok=2;g_tex_gen_why[1]++;
+   VkDescriptorSet b=take();assert(b&&b!=a&&img(b)==10101&&img(a)==999);
+  }else{
+   if(mode==25){mark_ids[mark_seq++]=1;}
+   if(mode==26){g_samp_gen++;}
+   if(mode==27){drop(&image);}
+   if(mode==28){job=4;}
+   if(mode==29){ring_pool_ok=1;}
+   if(mode==30){g_ring_cold=0;}
+   if(mode==31){ring_img_set(&g_ring[0],1,1,&image);}
+   VkDescriptorSet b=take(); assert(b&&b!=a&&updates>u&&img(a)==999);
+  }
+ }else if(mode>=15){
+  // Grow only on demand at one recording fence. Each still-live draw
+  // needs its own set. Exhaustion must leave all earlier writes intact.
+  const char *limits[]={"20","24","32","40","48","99","1","48"};
+  const int expected[]={20,24,32,40,48,99,6,6};
+  int k=mode-15;assert(k<8);
+  if(limits[k])setenv("DM_VK_RING_MAX",limits[k],1);else unsetenv("DM_VK_RING_MAX");
+  fail_growth=k==7;
+  for(int i=0;i<expected[k];i++){
+   g_samp_gen++;VkDescriptorSet s=take();
+   assert((uintptr_t)s==(uintptr_t)i+1&&img(s)==10101);
+   assert(owned==(i<6?6:i+1)&&g_ring_n==owned&&take()==s);
+  }
+  g_samp_gen++;assert(!take()&&g_ring_none==1&&g_ring_n==expected[k]);
+  assert(g_ring_grown==(unsigned)(owned-6)&&!transient);
+  next(2);VkDescriptorSet reused=take();
+  assert(reused&&sampler(reused)==2002&&owned==expected[k]&&g_ring_n==owned);
+ }else if(mode==0){
   // Both registrations already exist globally before the older job replays.
   // Its set is then selected again after completion for the newer job.
   VkDescriptorSet a=take();assert(sampler(a)==1002&&g_samp_gen==2);
@@ -501,6 +613,40 @@ int main(int argc,char **argv){ setenv("DM_VK_RING_MAX","6",1);
  }else if(mode==11){
   // an unread ID's image stays bound, but the fill does not count it as drawn
   mark_cold=2;VkDescriptorSet a=take();assert(img(a)==10101&&cold_lookups==1);
+ }else if(mode==14){
+  // A true first use in a still-recording job must replace a waiting dummy
+  // in the new set only, even though the sampler and pool did not change.
+  setenv("DM_VK_RING_PATCH","1",1);ring_pool_ok=0;
+  VkDescriptorSet a=take();assert(img(a)==999);
+  for(int i=1;i<6;i++){g_tex_gen_why[1]++;assert(take());}
+  ring_pool_ok=2;g_tex_gen_why[1]++;assert(!take()&&transient==0);
+  tbl_overflow_identity before;assert(tbl_overflow_identity_get(&before));
+  VkDescriptorSet b=vk_alloc_set(vk_tbl_dsl());
+  assert(tbl_patch_fresh(0,17,b,&before));
+  assert(img(b)==10101&&img(a)==999&&sampler(a)==sampler(b)&&g_ring_full==1);
+  assert(g_ring_n==6&&g_ring_none==1&&transient==1);
+ }else if(mode==13){
+  setenv("DM_VK_RING_PATCH","1",1);
+  VkDescriptorSet a=take();
+  for(int i=1;i<6;i++){g_samp_gen++;assert(take());}
+  // Six immutable versions at one recording fence. A seventh must copy
+  // texture descriptors and patch the new job's sampler in its own set.
+  tbl_overflow_identity before;
+  job=2;assert(!take()&&transient==0&&tbl_overflow_identity_get(&before));
+  VkDescriptorSet b=vk_alloc_set(vk_tbl_dsl());
+  assert(tbl_patch_fresh(0,17,b,&before));set_fence[7]=last_fence+1;
+  tbl_overflow_save(b,17,&before,0);
+  assert((uintptr_t)b==7&&img(b)==10101&&sampler(b)==2002);
+  assert(g_ring_cur==-1&&g_tbl_overflow.slot.set==b&&g_tbl_overflow.slot.valid);
+  assert(img(a)==10101&&sampler(a)==1002&&g_ring_full==1);
+  job=4;g_samp_gen++;assert(!take()&&transient==1&&tbl_overflow_identity_get(&before));
+  VkDescriptorSet c=vk_alloc_set(vk_tbl_dsl());
+  assert(tbl_patch_fresh(0,17,c,&before));
+  assert((uintptr_t)c==8&&sampler(c)==1002&&img(c)==10101&&sampler(b)==2002);
+  assert(g_ring_n==6&&g_ring_none==2&&transient==2);
+  g_pool_tex_base++;assert(!take()&&tbl_overflow_identity_get(&before));
+  unsigned prior=updates;assert(!tbl_patch_fresh(0,17,c,&before)); // no compatible source
+  assert(updates==prior&&transient==2);
  }else if(mode==12){
   // DM_VK_POOL_MARK: when all ring sets are still referenced, never reuse a stale marked set; fall back to NULL for a fresh canonical table.
   mark_on=1;VkDescriptorSet a=NULL;for(int i=0;i<6;i++){last_fence++;assert((a=take()));}
@@ -509,7 +655,12 @@ int main(int argc,char **argv){ setenv("DM_VK_RING_MAX","6",1);
   job=0;assert(!take()&&g_ring_stale==0&&g_ring_none==2);
   job=1;g_samp_gen++;g_pool_tex_base=1;assert(!take()&&g_ring_stale==0&&g_ring_none==3);
  }
- for(int i=0;i<RING_N;i++){free(g_ring[i].img);free(g_ring[i].pend);}
+ for(int i=0;i<g_ring_n;i++){
+  ring_slot *r=&g_ring[i];
+  free(r->img);free(r->itid);free(r->pend);free(r->cp);free(r->kpos);
+  free(r->pb);free(r->cb);free(r->ch);
+ }
+ if(g_ring!=g_ring_initial)free(g_ring);
  return 0;
 }
 """.replace("DEFS", defs).replace("SNAPSHOT", function(tex, "int vk_registry_snapshot(")).replace(
@@ -538,7 +689,7 @@ class PoolTables(unittest.TestCase):
                                 str(c), "-o", str(exe)], check=True)
                 return exe
             exe = compile_one(source, "candidate")
-            for mode in list(range(13)) + [14]:
+            for mode in list(range(13)) + [14, 15]:
                 subprocess.run([str(exe), str(mode)], check=True, timeout=15)
             bounded = source.replace("TBL_PERSIST_BYTES = 32 << 20", "TBL_PERSIST_BYTES = 6 * sizeof(tex_t)")
             exe = compile_one(bounded, "six-slots")
@@ -568,7 +719,7 @@ class PoolTables(unittest.TestCase):
                                 str(c), "-o", str(exe)], check=True)
                 return exe
             exe = compile_one(source, "candidate")
-            for mode in range(13):
+            for mode in range(39):
                 subprocess.run([str(exe), str(mode)], check=True, timeout=15)
             # Recreate the previous global-generation-only hit/update predicates.
             previous = source.replace(" && r->sampseq == sampseq", "").replace(

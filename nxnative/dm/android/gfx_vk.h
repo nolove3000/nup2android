@@ -56,7 +56,7 @@ typedef struct {
     VkPhysicalDeviceProperties props; VkPhysicalDeviceMemoryProperties mem;
     VkPipelineCache pcache;
     // nx2android's Turnip with TU_X_UBO_STATE=1 (nat_on): a draw's own packets written by tu_x_enc_draw outside any command buffer and called by tu_x_run (gfx_vk_exec.c mtl_nat_draw, lane_draw)
-    uint32_t (*tu_x_enc)(VkDevice, uint32_t *, uint32_t, uint64_t, const void *); int (*tu_x_words)(VkCommandBuffer, const uint32_t *, uint32_t, uint32_t, uint32_t); int nat_on;
+    uint32_t (*tu_x_enc)(VkDevice, uint32_t *, uint32_t, uint64_t, const void *); int (*tu_x_words)(VkCommandBuffer, const uint32_t *, uint32_t, uint32_t, uint32_t); int nat_on, ubo_state_on;
     void (*tu_x_draw)(VkCommandBuffer, const void *);   // nx2android's Turnip (tu_x_draw): a draw's uniform buffers, vertex and index buffers and range in one call (gfx_vk_exec.c lane_draw); NULL elsewhere and without tu_x_ubos
     void (*tu_x_ubos)(VkCommandBuffer, uint32_t, uint32_t, const void *);   // nx2android's Turnip (tu_x_dyn_ubos) with DM_VK_XUBO=1: dynamic uniform buffers by GPU address (gfx_vk_exec.c xubo_send), NULL elsewhere
     // Immutable stage sets only: 1 updates offsets in place, 0 performs the canonical bind internally.
@@ -72,6 +72,7 @@ typedef struct {
     int has_hostptr;   // DM_VK_POOL_HOSTPTR=1 on Turnip: memory pools are the game's own pages imported (VK_EXT_external_memory_host; gfx_vk_core.c pool_hostptr)
     int turnip;   // the driver is Mesa's Turnip: the work-arounds for Qualcomm's driver are off by default (gfx_vk_exec.c: LRZ touches, fragment-depth variants, self-MRT scratch, the per-pass bind cache reset)
     int has_pstats;   // DM_VK_PIPE_STATS=1: VK_KHR_pipeline_executable_properties on, compute pipelines' compiler statistics logged (gfx_vk_core.c acct_cpipe)
+    int has_pipeline_cache_control;
     int has_gpl, has_gpl_dyn, has_bc, has_astc, has_gs, has_depth_clip_ctl, has_custom_border, has_robust2, has_xfb, has_imageless, has_dtiming, has_dynrender, has_timeline, has_draw_count;   // has_draw_count: drawIndirectCount (multi-draws by the GPU's count)
     int has_filter_cubic; // EXT filter_cubic enabled; each blit still checks the source format capability
     int has_occ_precise;  // exact samples-passed query counts (used as a ratio by Bananza, not only a visibility Boolean)
@@ -83,6 +84,7 @@ typedef struct {
     float max_aniso;
     // subgroups (vk_init): VkPhysicalDeviceSubgroupProperties' size, stages, operations and quadOperationsInAllStages; VkPhysicalDeviceSubgroupSizeControlProperties'
     // range and maxComputeWorkgroupSubgroups; DM_VK_SUBGROUP_PIN's required size (sg_pin) and the stages it is given to (vk_sg_pin)
+    int gs_u16;   // opt-in translated halfword stores, gated by storageBuffer16BitAccess
     uint32_t sg_size, sg_stages, sg_ops, sg_quad_all, sg_min, sg_max, sg_maxwgs, sg_pin_stages; VkPipelineShaderStageRequiredSubgroupSizeCreateInfo sg_pin;
 } vkdev_t;
 extern vkdev_t V;
@@ -150,6 +152,7 @@ typedef struct {
     int bad, noted, pp_half;
 } vk_mesh_arena_t;
 vk_mesh_arena_t *vk_sub_mesh_arena(void);
+int vk_mesh_arena_take(vk_mesh_arena_t *a, VkDeviceSize size);
 VkCommandBuffer vk_upload_cmd(void);   // the current submission's upload command buffer (runs before the main one)
 void *vk_scratch(VkDeviceSize n, VkDeviceSize align, VkBuffer *buf, VkDeviceSize *off);   // host-visible memory that lives until this submission completes
 // Bounded staging for a texture's first upload once this submission's scratch is over DM_VK_SCRATCH_MAX_MB (gfx_vk_tex.c pkg_upload): one 128 MB buffer and a command

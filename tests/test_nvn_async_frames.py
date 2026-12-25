@@ -57,6 +57,10 @@ static pthread_t worker;
 static pthread_mutex_t g_job_mu=PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_job_cv=PTHREAD_COND_INITIALIZER,g_jobdone_cv=PTHREAD_COND_INITIALIZER;
 static uint64_t observed[16],backend_frame;static int observed_n;
+// The first submission's copy must stay alive through the next submit.
+static uint64_t record;
+static int retired;
+static void sub_buf_free(void *p){assert(p==&record && observed_n==2);retired++;}
 static uint64_t dm_nvn_frame_count(void){return atomic_load(&guest_frame);}
 static uint64_t now_ns(void){return atomic_fetch_add(&clock_ns,1000)+1000;}
 static void dm_perf_replay_thread(void){}
@@ -81,7 +85,8 @@ PUSH
 int main(void){
  uint64_t ticket10=0,ticket11=0;
  atomic_store(&guest_frame,10);
- assert(job_push((nvn_job){.kind=JOB_SUBMIT})==1);
+ uint64_t *handles=malloc(sizeof *handles);*handles=(uintptr_t)&record;
+ assert(job_push((nvn_job){.kind=JOB_SUBMIT,.n=1,.h=handles})==1);
  assert(job_push((nvn_job){.kind=JOB_SUBMIT})==2);
  assert(job_push((nvn_job){.kind=JOB_PRESENT,.ticket=&ticket10})==3);
  atomic_store(&guest_frame,11);
@@ -95,7 +100,7 @@ int main(void){
  pthread_cancel(worker);pthread_join(worker,NULL);
  const uint64_t want[]={20,20,21,22,23};
  assert(observed_n==5&&!memcmp(observed,want,sizeof want));
- assert(ticket10==3&&ticket11==5);
+ assert(ticket10==3&&ticket11==5 && retired==1);
  for(int i=1;i<=5;i++)assert(g_job_fence[i]==(uint64_t)i);
  free(g_jobs);
  return 0;
@@ -105,7 +110,7 @@ int main(void){
         parent=ROOT/'target/tests';parent.mkdir(parents=True,exist_ok=True)
         with tempfile.TemporaryDirectory(prefix='async-frames-',dir=parent) as tmp:
             p=Path(tmp);(p/'main.c').write_text(code, encoding='utf-8')
-            subprocess.run(['cc','-std=c11','-g','-O1','-pthread','-fsanitize=address,undefined',str(p/'main.c'),'-o',str(p/'test')],check=True,capture_output=True)
+            subprocess.run(['cc','-std=c11','-g','-O1','-pthread','-fsanitize=address,undefined',str(p/'main.c'),'-o',str(p/'test')],check=True)
             subprocess.run([str(p/'test')],check=True,timeout=10)
 if __name__=='__main__':unittest.main()
 

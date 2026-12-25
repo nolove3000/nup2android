@@ -15,7 +15,7 @@ typedef struct { const uint8_t *e; int done; } ctl_iter;
 static int ctl_next(ctl_iter *it, uint64_t *v) {
     if (it->done) return 0;
     memcpy(v,it->e,8); it->e += 8; it->done = !!(*v & CTL_LAST); *v &= ~CTL_LAST;
-    assert(ctl_kind(*v) == CTL_CHUNK); return 1;
+    assert(ctl_is_chunk(ctl_kind(*v))); return 1;
 }
 static void artifact_pending(cmd_t *);
 static uint8_t *cmd_alloc(cmd_t *o, uint32_t n) { artifact_pending(o); uint8_t *p = o->cur; o->cur += n; assert(o->cur <= o->end); return p; }

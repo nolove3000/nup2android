@@ -29,6 +29,8 @@ class PushMemo(unittest.TestCase):
         for name in ("static void push_constants(", "static uint32_t storage_dynamic_offset(", "static int set_memo_get("):
             start = source.index(name)
             helpers.append(source[start:source.index("\n}\n", start) + 3])
+        start = source.index('static inline set_memo_t *set_memo_slot(')
+        memo_slot = source[start:source.index('\n}\n', start) + 3]
         memo = next(x for x in source.splitlines() if x.startswith("typedef struct ") and x.endswith(" set_memo_t;"))
         start = source.index("        case OP_PUSH_CONST:")
         dispatch = source[start:source.index("        case OP_MULTI_DRAW:", start)]
@@ -55,9 +57,7 @@ int g_memo_log=0;
 static uint64_t g_set_epoch=9, g_ssbo_gen[6], g_ubo_gen[6], g_tex_gen, g_samp_gen, g_ubd_gen, g_num_um, g_num_im;
 static uint32_t g_draw_binst; static int g_buffer_memo=1;
 static struct { struct { VkPhysicalDeviceLimits limits; } props; int turnip; } V;
-static inline set_memo_t *set_memo_slot(int st, const vkshader_t *s) {
- uint64_t x = (uint64_t)(uintptr_t)s * 0x9E3779B97F4A7C15ull ^ S.bind_sig[st] ^ (uint64_t)g_draw_binst * 0xC2B2AE3D27D4EB4Full;
- x ^= x >> 29; return &g_smt[st][(x * 0xD6E8FEB86659FD93ull >> 40) % MEMO_N]; }
+MEMO_SLOT
 static inline int xubo_dyn(const vkshader_t *s, int i) { (void)s; (void)i; return 0; }
 static inline void ro_ubo_clamp_range(VkDescriptorBufferInfo *d) { (void)d; }
 #define VKLOG(...) ((void)0)
@@ -115,7 +115,7 @@ int main(void) {
     return 0;
 }
 """
-        for name, value in (("DECLARATIONS", "\n".join(declarations)), ("MEMO_TYPE", memo),
+        for name, value in (("MEMO_SLOT", memo_slot), ("DECLARATIONS", "\n".join(declarations)), ("MEMO_TYPE", memo),
                             ("HELPERS", "\n".join(helpers)), ("DISPATCH", dispatch)):
             code = code.replace(name, value)
         target = ROOT / "target/tests"
